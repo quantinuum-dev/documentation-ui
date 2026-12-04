@@ -357,7 +357,7 @@ QNLP
 # SPSA
 # Thouless
 # Toffoli
-# Toric
+Toric
 # TRNG
 # UCCD
 # Uncompute
