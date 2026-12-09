@@ -4405,8 +4405,10 @@ function numrefLink(e, linkText) {
 function markNumfig() {
   const rootMeta = path.join(outputRoot, M.routeBase, "meta.json");
   if (!M.numfig || !fs.existsSync(rootMeta)) return;
-  const meta = JSON.parse(fs.readFileSync(rootMeta, "utf8"));
-  fs.writeFileSync(rootMeta, `${JSON.stringify({ ...meta, numfig: true }, null, 2)}\n`, "utf8");
+  const { title, numfig: _numfig, ...rest } = JSON.parse(fs.readFileSync(rootMeta, "utf8"));
+  // Fixed key order, so a staged (committed) meta.json and a rebuilt one match.
+  const meta = { ...(title !== undefined && { title }), numfig: true, ...rest };
+  fs.writeFileSync(rootMeta, `${JSON.stringify(meta, null, 2)}\n`, "utf8");
 }
 
 /** JSX components we emit that carry `{…}` expressions (e.g. `<Tabs items={[…]}>`)
