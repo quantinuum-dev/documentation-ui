@@ -98,6 +98,9 @@ export function extractMdx(source, config, options = {}) {
 // visible part is an identifier, not prose.
 const MEMBER_HEADING = /\[#[\w.]+\]\s*$/;
 
+// A MyST cross-reference target on a line of its own: `(label)=`.
+const MYST_TARGET = /^\([^()\s]+\)=$/;
+
 // Fumadocs' marker keeping a heading out of the page contents; not prose.
 const NO_TOC = /\s*\[!toc\]\s*$/;
 
@@ -136,6 +139,7 @@ function walk(node, ctx) {
     const segment = builder.build();
     if (!segment) return;
     if (looksLikeMarkup(segment.text)) return;
+    if (MYST_TARGET.test(segment.text.trim())) return;
     if (
       ctx.apiReference &&
       node.type === "heading" &&
