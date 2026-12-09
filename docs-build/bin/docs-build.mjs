@@ -5,6 +5,10 @@
 //   docs-build                      use ./docs-build.config.json
 //   docs-build --config <file>      use another config
 //   docs-build --skip-api           reuse the existing quartodoc output
+//   docs-build --freeze <globs>     also re-freeze these RST pages (comma-separated
+//                                   page globs, e.g. '**') into each module's
+//                                   mergedProse dir; --freeze-nav also writes
+//                                   the sidebar (see `freeze` in src/generate.mjs)
 //   docs-build cutover <freeze dir> [--dry-run]
 //                                   replace frozen MDX with its git-moved sources
 //                                   (see src/cutover.mjs)
@@ -19,7 +23,8 @@
 //       "mergedProse": "docs",            // committed MDX staged into the output
 //       "quartodoc": "quartodoc",         // quartodoc project (uv) to build
 //       "apiSource": "quartodoc/reference",
-//       "execute": { "project": "." }     // optional: run notebooks in this uv project
+//       "execute": { "project": "." },    // optional: run notebooks in this uv project
+//       "sourceGenerators": "docs-generators.json" // optional: scripts writing pages first
 //     }]
 //   }
 //
@@ -60,6 +65,15 @@ const configFile = path.resolve(
   configIndex >= 0 ? argv[configIndex + 1] : "docs-build.config.json",
 );
 const skipApi = argv.includes("--skip-api");
+const freezeIndex = argv.indexOf("--freeze");
+const freezePages =
+  freezeIndex >= 0
+    ? (argv[freezeIndex + 1] ?? "").split(",").map((p) => p.trim()).filter(Boolean)
+    : [];
+if (freezeIndex >= 0 && freezePages.length === 0) {
+  console.error("docs-build: --freeze needs comma-separated page globs, e.g. '**'");
+  process.exit(1);
+}
 
 if (!fs.existsSync(configFile)) {
   console.error(`docs-build: no config found at ${configFile}`);
@@ -90,9 +104,19 @@ const modules = (config.modules ?? []).map((entry) => {
     executeBlocks: entry.executeBlocks
       ? { ...entry.executeBlocks, project: resolve(entry.executeBlocks.project) }
       : undefined,
+    sourceGenerators: resolve(entry.sourceGenerators),
     quartodoc: resolve(quartodoc),
   };
 });
+
+for (const mod of modules) {
+  if (!freezePages.length) break;
+  if (!mod.mergedProse) {
+    console.error(`docs-build: --freeze: ${mod.name} has no mergedProse dir to freeze into`);
+    process.exit(1);
+  }
+  mod.freeze = { pages: freezePages, outDir: mod.mergedProse, nav: argv.includes("--freeze-nav") };
+}
 
 for (const mod of modules) {
   if (!mod.quartodoc || skipApi) continue;

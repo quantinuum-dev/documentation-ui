@@ -86,13 +86,17 @@ let logRoot = "";
  * @property {{ prefixDocument?: boolean }} [autosectionlabel] As Sphinx's
  *   `sphinx.ext.autosectionlabel`: section titles are `:ref:` labels, prefixed
  *   with `<page>:` when `prefixDocument` (`autosectionlabel_prefix_document`).
+ * @property {string} [sourceGenerators] Absolute path to the product's
+ *   `docs-generators.json`: scripts run in its uv project before conversion to
+ *   write (gitignored) pages and partials; see run_source_generators.py.
  * @property {{ pages: string[], outDir: string, exclude?: string[], nav?: boolean }} [freeze]
  *   Also write the RST pages matching these globs (module-relative, no
  *   extension; `*` within a segment, `**` across) as committable MDX into
  *   `outDir`, except those matching `exclude`: `jupyter-execute` becomes
  *   ```` ```python exec ```` and each top-level `.. include::` becomes an
  *   `<include>` of an `_<name>.mdx` partial. `nav` also writes the sidebar
- *   (meta.json files and nav sidecars) for once the RST is gone.
+ *   (meta.json files and nav sidecars) for once the RST is gone. Pages written
+ *   by `sourceGenerators` are never frozen.
  */
 
 /**
@@ -817,6 +821,11 @@ function resolvePySymbol(target) {
  * repo>` and staged from the repo on every build. Null otherwise. Set per module.
  * @type {string | null} */
 let downloadRoot = null;
+
+/** Absolute paths of the files the module's `sourceGenerators` write. A freeze
+ * leaves them (and includes of them) to the generators. Set per module.
+ * @type {Set<string>} */
+let generatedSources = new Set();
 
 /** Stage a `{download}`/`{nb-download}` target as a static asset and return an
  * anchored download link. Sphinx generates `_code/<nb>.ipynb` (a code-cells-only
@@ -2224,6 +2233,50 @@ function executeNotebooks(mod) {
     path.join(cacheRoot, ".nb-exec", mod.name),
     mod.skipDirs ?? [],
   );
+}
+
+/**
+ * Run the module's `sourceGenerators` in its repo's uv project. Without uv (the
+ * site image's builder) their outputs must already exist. Returns the absolute
+ * paths of the files they write.
+ * @param {DocsModule} mod @returns {Set<string>}
+ */
+function runSourceGenerators(mod) {
+  if (!mod.sourceGenerators) return new Set();
+  const file = path.resolve(mod.sourceGenerators);
+  const root = path.dirname(file);
+  /** @type {string[]} */
+  const outputs = (JSON.parse(fs.readFileSync(file, "utf8")).outputs ?? []).map(
+    (/** @type {string} */ out) => path.join(root, out),
+  );
+  const run = spawnSync(
+    "uv",
+    [
+      "run",
+      "--project",
+      root,
+      "--frozen",
+      "--no-dev",
+      "python",
+      path.join(scriptDir, "run_source_generators.py"),
+      file,
+    ],
+    { stdio: "inherit" },
+  );
+  if (run.error && /** @type {any} */ (run.error).code === "ENOENT") {
+    const missing = outputs.filter((out) => !fs.existsSync(out));
+    if (missing.length) {
+      throw new Error(
+        `[generate-docs] ${mod.name}: uv not found and no pre-generated ${missing.map((m) => path.relative(logRoot, m)).join(", ")}`,
+      );
+    }
+    console.log(`[generate-docs] ${mod.name}: uv not found, using pre-generated sources`);
+  } else if (run.error || run.status !== 0) {
+    throw new Error(`[generate-docs] ${mod.name}: source generators failed`, {
+      cause: run.error,
+    });
+  }
+  return new Set(outputs);
 }
 
 /**
@@ -6530,6 +6583,7 @@ function writeFreezeSources(outDir) {
   }
   const entries = Object.entries(merged)
     .filter(([out]) => fs.existsSync(path.join(outDir, out)))
+    .filter(([, src]) => !generatedSources.has(path.resolve(outDir, src)))
     .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0));
   fs.writeFileSync(file, `${JSON.stringify(Object.fromEntries(entries), null, 2)}\n`, "utf8");
 }
@@ -6770,7 +6824,8 @@ function writeFrozenPage(rel, md, includes, source) {
     for (const [, target] of fs
       .readFileSync(existing, "utf8")
       .matchAll(INCLUDE_LINE)) {
-      fs.rmSync(path.resolve(path.dirname(existing), target), { force: true });
+      const partial = path.resolve(path.dirname(existing), target);
+      if (!generatedSources.has(partial)) fs.rmSync(partial, { force: true });
     }
   }
   /** @type {Map<string, string>} */
@@ -6793,6 +6848,10 @@ function writeFrozenPage(rel, md, includes, source) {
         const name = path.posix.basename(src).replace(/\.rst(\.inc)?$/, "");
         const partial = path.posix.join(path.posix.dirname(src), `_${name}.mdx`);
         const { lead, rest } = splitLeadingHeading(body);
+        const target = path.posix.relative(pageDir, partial);
+        const include = `${lead}<include>${target.startsWith(".") ? target : `./${target}`}</include>`;
+        // A generated include has a generated MDX partial of its own.
+        if (generatedSources.has(path.resolve(includes[Number(n)]))) return include;
         const text = `${rest.trim()}\n`;
         const prior = frozenPartials.get(partial);
         if (prior && prior.text !== text) {
@@ -6808,8 +6867,7 @@ function writeFrozenPage(rel, md, includes, source) {
         frozenPartials.set(partial, { text, page: rel, src: includes[Number(n)] });
         frozenSources.set(partial, includes[Number(n)]);
         files.set(partial, text);
-        const target = path.posix.relative(pageDir, partial);
-        return `${lead}<include>${target.startsWith(".") ? target : `./${target}`}</include>`;
+        return include;
       },
     );
   if (page.includes(INCLUDE_MARK)) {
@@ -7049,6 +7107,12 @@ function convertModule(mod) {
   frozenSources = new Map();
   const committedDir = mod.freeze?.outDir ?? mod.mergedProse;
   downloadRoot = committedDir ? path.dirname(path.resolve(committedDir)) : null;
+  generatedSources = runSourceGenerators(mod);
+  const generatedPages = [...generatedSources]
+    .filter((out) => out.endsWith(".rst"))
+    .map((out) =>
+      path.relative(M.sphinxRoot, out).replace(/\.rst$/, "").split(path.sep).join("/"),
+    );
 
   // API-only module (e.g. the tket API reference): no Sphinx prose to walk — the
   // whole sidebar comes from the quartodoc project. Clean the route output, ingest
@@ -7096,7 +7160,7 @@ function convertModule(mod) {
   const frozenPages = new Set();
   // Pages being (re)frozen are converted from their RST even when committed.
   const freezePatterns = (mod.freeze?.pages ?? []).map((p) => ({ p, re: pageGlob(p) }));
-  const freezeExclude = (mod.freeze?.exclude ?? []).map(pageGlob);
+  const freezeExclude = [...(mod.freeze?.exclude ?? []), ...generatedPages].map(pageGlob);
   /** @param {string} rel */
   const isFreezePage = (rel) =>
     freezePatterns.some(({ re }) => re.test(rel)) &&
