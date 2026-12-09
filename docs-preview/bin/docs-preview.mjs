@@ -35,6 +35,44 @@ const paths = resolveHarnessPaths(repoDir);
 const exporting = command === "build";
 const outDir = path.resolve(repoDir, flagValue("--out-dir") ?? path.join("build", "site"));
 
+// Installed as a dependency, this package sits in node_modules, where Next's
+// build output and the staged assets don't belong: run a copy of the app from
+// the repo's build dir instead, resolving packages from beside this one.
+const installedIn = nodeModulesAbove(harnessDir);
+const appDir = installedIn ? path.join(repoDir, "build", ".docs-preview") : harnessDir;
+if (installedIn) copyApp(installedIn);
+
+/** The node_modules directory `dir` is installed in, or null.
+ * @param {string} dir @returns {string | null} */
+function nodeModulesAbove(dir) {
+  for (let d = path.dirname(dir); d !== path.dirname(d); d = path.dirname(d)) {
+    if (path.basename(d) === "node_modules") return d;
+  }
+  return null;
+}
+
+/** @param {string} modules */
+function copyApp(modules) {
+  fs.mkdirSync(appDir, { recursive: true });
+  for (const name of [
+    "app",
+    "src",
+    "next.config.mjs",
+    "postcss.config.cjs",
+    "source.config.ts",
+    "tailwind.config.ts",
+    "tsconfig.json",
+  ]) {
+    fs.rmSync(path.join(appDir, name), { recursive: true, force: true });
+    fs.cpSync(path.join(harnessDir, name), path.join(appDir, name), { recursive: true });
+  }
+  // Scopes the copy's modules as ESM, as in this package, not as the repo's.
+  fs.writeFileSync(path.join(appDir, "package.json"), '{ "private": true, "type": "module" }\n');
+  const link = path.join(appDir, "node_modules");
+  fs.rmSync(link, { recursive: true, force: true });
+  fs.symlinkSync(modules, link, "dir");
+}
+
 if (full) {
   if (paths.generateCommand) {
     console.log(`docs-preview: regenerating derived pages — ${paths.generateCommand}`);
@@ -46,9 +84,11 @@ if (full) {
       // in a repo's generate command without the repo installing anything.
       env: {
         ...process.env,
-        PATH: [path.join(harnessDir, "node_modules", ".bin"), process.env.PATH].join(
-          path.delimiter,
-        ),
+        PATH: [
+          path.join(harnessDir, "node_modules", ".bin"),
+          path.join(repoDir, "node_modules", ".bin"),
+          process.env.PATH,
+        ].join(path.delimiter),
       },
     });
     if (generated.status !== 0) process.exit(generated.status ?? 1);
@@ -74,7 +114,7 @@ if (!fs.existsSync(paths.contentDir)) {
 // for dev; copy them for an export, which must be self-contained. Asset folders
 // are recreated rather than linked so downloads can be added inside them.
 function stageAssets() {
-  const publicDir = path.join(harnessDir, "public");
+  const publicDir = path.join(appDir, "public");
   fs.mkdirSync(publicDir, { recursive: true });
   for (const entry of fs.readdirSync(publicDir)) {
     if (entry === ".gitkeep") continue;
@@ -147,7 +187,7 @@ console.log(
 );
 
 const nextBin = require.resolve("next/dist/bin/next");
-if (exporting) fs.rmSync(path.join(harnessDir, "out"), { recursive: true, force: true });
+if (exporting) fs.rmSync(path.join(appDir, "out"), { recursive: true, force: true });
 const passthrough = argv.filter((a) => a !== command && a !== "--full");
 for (const flag of ["--repo", "--content", "--out-dir"]) {
   const i = passthrough.indexOf(flag);
@@ -155,7 +195,7 @@ for (const flag of ["--repo", "--content", "--out-dir"]) {
 }
 
 const child = spawn(process.execPath, [nextBin, command, ...passthrough], {
-  cwd: harnessDir,
+  cwd: appDir,
   stdio: "inherit",
   env: {
     ...process.env,
@@ -171,7 +211,7 @@ const child = spawn(process.execPath, [nextBin, command, ...passthrough], {
 child.on("exit", (code) => {
   if (code === 0 && exporting) {
     fs.rmSync(outDir, { recursive: true, force: true });
-    fs.cpSync(path.join(harnessDir, "out"), outDir, { recursive: true });
+    fs.cpSync(path.join(appDir, "out"), outDir, { recursive: true });
     console.log(`docs-preview: static site written to ${outDir}`);
   }
   process.exit(code ?? 0);

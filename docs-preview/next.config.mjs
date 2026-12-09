@@ -1,3 +1,4 @@
+import fs from "node:fs";
 import path from "node:path";
 import { createMDX } from "fumadocs-mdx/next";
 
@@ -6,8 +7,9 @@ import { resolveHarnessPaths } from "./src/lib/paths.mjs";
 const { contentDir, repoDir } = resolveHarnessPaths();
 const harnessDir = import.meta.dirname;
 
-// The previewed MDX lives in the module repo, outside this package, so Turbopack
-// needs its resolution root raised to the nearest common ancestor of the two.
+// The previewed MDX lives in the module repo, outside this package, and when
+// docs-preview runs from a copy (installed as a dependency) its packages are a
+// symlink away; Turbopack needs its resolution root raised to cover them all.
 function commonAncestor(a, b) {
   let root = a;
   while (root !== b && !b.startsWith(root + path.sep)) {
@@ -17,6 +19,8 @@ function commonAncestor(a, b) {
   }
   return root;
 }
+const modules = path.join(harnessDir, "node_modules");
+const roots = [contentDir, ...(fs.existsSync(modules) ? [fs.realpathSync(modules)] : [])];
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
@@ -24,7 +28,7 @@ const nextConfig = {
   // CLAUDE.md into it (or into a consuming repo's checkout).
   agentRules: false,
   turbopack: {
-    root: commonAncestor(harnessDir, contentDir),
+    root: roots.reduce(commonAncestor, harnessDir),
   },
   experimental: {
     externalDir: true,
