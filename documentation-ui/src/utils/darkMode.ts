@@ -14,7 +14,7 @@ const isDark = (mode: Mode): boolean => {
 
 const getTheme = () => {
   const localMode = localStorage.getItem(mode_storage_key)
-  // Default to dark mode if none specified.
+  // Default to light mode if none specified.
   const resolvedMode = localMode !== null && isMode(localMode) ? localMode : ('light' as const)
   return {
     mode: resolvedMode,
@@ -33,12 +33,13 @@ const subscribeToTheme = (callback: (state: { isDark: boolean; mode: Mode }) => 
     callback(theme)
   }
   _callback()
+  const mediaQuery = window.matchMedia('(prefers-color-scheme: dark)')
   window.addEventListener('storage', _callback)
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', _callback)
+  mediaQuery.addEventListener('change', _callback)
 
   return () => {
     window.removeEventListener('storage', _callback)
-    window.matchMedia('(prefers-color-scheme: dark)').removeEventListener('change', _callback)
+    mediaQuery.removeEventListener('change', _callback)
   }
 }
 

@@ -8,6 +8,7 @@ const DefaultLink = defaultMdxComponents.a
 
 /** In-page `#anchor` links stay native: routed through next/link with
  * `trailingSlash`, they re-navigate instead of scrolling to the heading. */
+// eslint-disable-next-line react-refresh/only-export-components
 function MdxLink(props: ComponentProps<'a'>) {
   if (props.href?.startsWith('#')) return <a {...props} />
   return <DefaultLink {...props} />

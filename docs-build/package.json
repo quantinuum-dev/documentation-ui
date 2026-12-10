@@ -13,6 +13,9 @@
   "bin": {
     "docs-build": "./bin/docs-build.mjs"
   },
+  "scripts": {
+    "test": "node --test src/*.test.mjs"
+  },
   "exports": {
     ".": "./src/generate.mjs",
     "./frozen-nav": "./src/frozen-nav.mjs"

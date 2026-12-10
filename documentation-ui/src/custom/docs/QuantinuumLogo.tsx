@@ -44,7 +44,6 @@ export const QuantinuumLogo = (props: ComponentProps<'svg'>) => {
           </g>
         </g>
       </g>
-      <script id="bw-fido2-page-script" />
     </svg>
   )
 }

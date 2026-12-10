@@ -31,6 +31,20 @@ jobs:
           pnpm i --frozen-lockfile
           pnpm test -- --run
 
+  test-docs-build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: jdx/mise-action@v5
+      - uses: quarto-dev/quarto-actions/setup@v2
+      - name: Install pandoc
+        run: sudo apt-get update && sudo apt-get install -y pandoc
+      - name: Test docs-build package
+        working-directory: docs-build
+        run: |
+          pnpm i --frozen-lockfile
+          pnpm test
+
   build:
     runs-on: ubuntu-latest
     steps:
@@ -41,6 +55,9 @@ jobs:
         run: |
           pnpm i --frozen-lockfile
           pnpm run build
+      - name: Typecheck docs-preview package
+        working-directory: docs-preview
+        run: pnpm run typecheck
       - name: Build storybook site
         working-directory: documentation-ui
         run: pnpm run build-storybook

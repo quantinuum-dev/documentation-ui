@@ -38,10 +38,16 @@ const CONFIG_FILE = "docs-preview.config.json";
  * @returns {DocsPreviewConfig}
  */
 function readConfig(repoDir) {
+  const configPath = path.join(repoDir, CONFIG_FILE);
   try {
-    return JSON.parse(fs.readFileSync(path.join(repoDir, CONFIG_FILE), "utf8"));
-  } catch {
-    return {};
+    return JSON.parse(fs.readFileSync(configPath, "utf8"));
+  } catch (error) {
+    if (error && typeof error === "object" && "code" in error && error.code === "ENOENT") {
+      return {};
+    }
+    throw new Error(
+      `Failed to read ${configPath}: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 

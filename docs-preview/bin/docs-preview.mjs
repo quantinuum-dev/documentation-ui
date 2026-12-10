@@ -19,21 +19,48 @@ const require = createRequire(import.meta.url);
 const harnessDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
 const argv = process.argv.slice(2);
-const command = argv.find((a) => !a.startsWith("-")) ?? "dev";
-const full = argv.includes("--full");
+let command;
+let full = false;
+let repoArg;
+let contentArg;
+let outDirArg;
+/** @type {string[]} */
+const passthrough = [];
 
-function flagValue(name) {
-  const i = argv.indexOf(name);
-  return i >= 0 ? argv[i + 1] : undefined;
+/** @param {string} flag @param {number} index */
+function requireValue(flag, index) {
+  if (index + 1 >= argv.length) {
+    console.error(`docs-preview: missing value for ${flag}`);
+    process.exit(1);
+  }
+  return argv[index + 1];
 }
 
-const repoDir = path.resolve(flagValue("--repo") ?? process.cwd());
-if (flagValue("--content")) process.env.DOCS_CONTENT_DIR = path.resolve(flagValue("--content"));
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  if (arg === "--full") {
+    full = true;
+  } else if (arg === "--repo") {
+    repoArg = requireValue(arg, i++);
+  } else if (arg === "--content") {
+    contentArg = requireValue(arg, i++);
+  } else if (arg === "--out-dir") {
+    outDirArg = requireValue(arg, i++);
+  } else if (!command && !arg.startsWith("-")) {
+    command = arg;
+  } else {
+    passthrough.push(arg);
+  }
+}
+command ??= "dev";
+
+const repoDir = path.resolve(repoArg ?? process.cwd());
+if (contentArg) process.env.DOCS_CONTENT_DIR = path.resolve(contentArg);
 process.env.DOCS_REPO_DIR = repoDir;
 
 const paths = resolveHarnessPaths(repoDir);
 const exporting = command === "build";
-const outDir = path.resolve(repoDir, flagValue("--out-dir") ?? path.join("build", "site"));
+const outDir = path.resolve(repoDir, outDirArg ?? path.join("build", "site"));
 
 // Installed as a dependency, this package sits in node_modules, where Next's
 // build output and the staged assets don't belong: run a copy of the app from
@@ -80,15 +107,18 @@ if (full) {
       cwd: paths.repoDir,
       shell: true,
       stdio: "inherit",
-      // The harness depends on @quantinuum/docs-build, so `docs-build` resolves
-      // in a repo's generate command without the repo installing anything.
+      // Put sibling and repo `.bin` directories on PATH so commands such as
+      // `docs-build` resolve whether invoked directly or via a package manager.
       env: {
         ...process.env,
         PATH: [
           path.join(harnessDir, "node_modules", ".bin"),
+          ...(installedIn ? [path.join(installedIn, ".bin")] : []),
           path.join(repoDir, "node_modules", ".bin"),
           process.env.PATH,
-        ].join(path.delimiter),
+        ]
+          .filter(Boolean)
+          .join(path.delimiter),
       },
     });
     if (generated.status !== 0) process.exit(generated.status ?? 1);
@@ -168,11 +198,25 @@ function stageDownloads(publicDir, place) {
       }
       if (!/\.mdx?$/.test(entry.name)) continue;
       for (const [, assets, rel] of fs.readFileSync(full, "utf8").matchAll(url)) {
-        const file = decodeURI(rel);
-        const to = path.join(publicDir, assets, "_downloads", file);
+        let file;
+        try {
+          file = decodeURI(rel);
+        } catch {
+          console.warn(`docs-preview: skipping malformed download URI: ${rel}`);
+          continue;
+        }
+        const downloadsRoot = path.resolve(publicDir, assets, "_downloads");
+        const to = path.resolve(downloadsRoot, file);
+        const from = path.resolve(root, file);
+        if (
+          path.relative(downloadsRoot, to).startsWith("..") ||
+          path.relative(root, from).startsWith("..")
+        ) {
+          console.warn(`docs-preview: skipping download outside repo root: ${file}`);
+          continue;
+        }
         if (seen.has(to) || fs.existsSync(to)) continue;
         seen.add(to);
-        const from = path.join(root, file);
         if (fs.existsSync(from)) place(from, to);
         else console.warn(`docs-preview: download not found in the repo: ${file}`);
       }
@@ -188,11 +232,6 @@ console.log(
 
 const nextBin = require.resolve("next/dist/bin/next");
 if (exporting) fs.rmSync(path.join(appDir, "out"), { recursive: true, force: true });
-const passthrough = argv.filter((a) => a !== command && a !== "--full");
-for (const flag of ["--repo", "--content", "--out-dir"]) {
-  const i = passthrough.indexOf(flag);
-  if (i >= 0) passthrough.splice(i, 2);
-}
 
 const child = spawn(process.execPath, [nextBin, command, ...passthrough], {
   cwd: appDir,
@@ -214,5 +253,5 @@ child.on("exit", (code) => {
     fs.cpSync(path.join(appDir, "out"), outDir, { recursive: true });
     console.log(`docs-preview: static site written to ${outDir}`);
   }
-  process.exit(code ?? 0);
+  process.exit(code ?? 1);
 });

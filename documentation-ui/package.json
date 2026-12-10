@@ -7,12 +7,12 @@
     "name": "Irfan Khan",
     "email": "irfan.khan@quantinuum.com"
   },
-  "sideEffects": false,
+  "sideEffects": ["*.css"],
   "scripts": {
     "storybook": "storybook dev -p 6006",
     "build-storybook": "storybook build",
-    "lint": "tsc && eslint src",
-    "lint:fix": "tsc && eslint src --fix",
+    "lint": "tsc --noEmit && eslint src",
+    "lint:fix": "tsc --noEmit && eslint src --fix",
     "format": "biome format --write src stories",
     "format:check": "biome format src stories",
     "typecheck": "tsc --noEmit",
@@ -58,7 +58,8 @@
     "./tailwindTheme": {
       "types": "./dist/types/src/tailwindTheme.d.ts",
       "default": "./dist/src/tailwindTheme.js"
-    }
+    },
+    "./syncTheme": "./dist/src/utils/syncTheme.js"
   },
   "types": "./dist/types/src/index.d.ts",
   "mode": "production",

@@ -54,11 +54,19 @@ export async function loadContext(argv) {
   /** @type {string[]} */
   const apiReference = [];
 
+  /** @param {string} flag @param {number} index */
+  const requireValue = (flag, index) => {
+    if (index + 1 >= argv.length) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return argv[index + 1];
+  };
+
   for (let i = 0; i < argv.length; i++) {
     const argument = argv[i];
-    if (argument === "--config") configFile = argv[++i];
-    else if (argument === "--words") words.push(argv[++i]);
-    else if (argument === "--api-reference") apiReference.push(argv[++i]);
+    if (argument === "--config") configFile = requireValue(argument, i++);
+    else if (argument === "--words") words.push(requireValue(argument, i++));
+    else if (argument === "--api-reference") apiReference.push(requireValue(argument, i++));
     else rest.push(argument);
   }
 

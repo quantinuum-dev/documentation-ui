@@ -38,6 +38,6 @@ repos:
       - id: commitlint
         name: commitlint
         language: system
-        entry: bash -c 'cd documentation-ui && pnpm --config.verify-deps-before-run=false exec commitlint --edit "$1"' --
+        entry: bash -c 'msg="$(realpath "$1")" && cd documentation-ui && pnpm --config.verify-deps-before-run=false exec commitlint --edit "$msg"' --
         stages: [commit-msg]
         pass_filenames: true
