@@ -7443,7 +7443,7 @@ function convertModule(mod) {
         navChildren: navChildren?.length ? navChildren : undefined,
       });
     }
-    if (mod.freeze.nav) {
+    if (mod.freeze.nav && frozenWritten.length > 0) {
       writeFrozenNav(mod.name, mod.freeze.outDir);
       writeRootMeta?.();
     }

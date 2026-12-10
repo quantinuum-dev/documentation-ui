@@ -60,20 +60,48 @@ if (process.argv[2] === "cutover") {
 }
 
 const argv = process.argv.slice(2);
-const configIndex = argv.indexOf("--config");
-const configFile = path.resolve(
-  configIndex >= 0 ? argv[configIndex + 1] : "docs-build.config.json",
-);
-const skipApi = argv.includes("--skip-api");
-const freezeIndex = argv.indexOf("--freeze");
-const freezePages =
-  freezeIndex >= 0
-    ? (argv[freezeIndex + 1] ?? "").split(",").map((p) => p.trim()).filter(Boolean)
-    : [];
-if (freezeIndex >= 0 && freezePages.length === 0) {
-  console.error("docs-build: --freeze needs comma-separated page globs, e.g. '**'");
-  process.exit(1);
+let configArg = "docs-build.config.json";
+let skipApi = false;
+let freezeNav = false;
+/** @type {string[]} */
+const freezePages = [];
+
+/** @param {string} flag @param {number} index */
+function requireValue(flag, index) {
+  if (index + 1 >= argv.length) {
+    console.error(`docs-build: missing value for ${flag}`);
+    process.exit(1);
+  }
+  return argv[index + 1];
 }
+
+for (let i = 0; i < argv.length; i++) {
+  const arg = argv[i];
+  if (arg === "--config") {
+    configArg = requireValue(arg, i++);
+  } else if (arg === "--skip-api") {
+    skipApi = true;
+  } else if (arg === "--freeze-nav") {
+    freezeNav = true;
+  } else if (arg === "--freeze") {
+    const pages = requireValue(arg, i++)
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (pages.length === 0) {
+      console.error("docs-build: --freeze needs comma-separated page globs, e.g. '**'");
+      process.exit(1);
+    }
+    freezePages.push(...pages);
+  } else {
+    console.error(
+      `docs-build: unexpected argument ${JSON.stringify(arg)} (quote globs such as '--freeze "**"')`,
+    );
+    process.exit(1);
+  }
+}
+
+const configFile = path.resolve(configArg);
 
 if (!fs.existsSync(configFile)) {
   console.error(`docs-build: no config found at ${configFile}`);
@@ -87,7 +115,7 @@ const resolve = (p) => (p ? path.resolve(configDir, p) : undefined);
 
 const outDir = resolve(config.outDir ?? "build/mdx");
 
-const modules = (config.modules ?? []).map((entry) => {
+const modules = (config.modules ?? []).map((entry) => {freezeNav
   const { sourceDir, quartodoc, ...rest } = entry;
   return {
     contentSubdir: "",
