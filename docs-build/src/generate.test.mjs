@@ -6,6 +6,32 @@ import path from "node:path";
 import { test } from "node:test";
 import { convertModules } from "./generate.mjs";
 
+/** A documented object for an API reference model (`api.json`); a module is
+ * named relative to the package (`pkg.core.impl` -> `core.impl`).
+ * @param {string} kind @param {string} anchor @param {string} [text] @param {object} [extra] */
+function apiDoc(kind, anchor, text = "", extra = {}) {
+  const name = anchor.split(".").slice(kind === "module" ? 1 : -1).join(".");
+  return {
+    kind, name, anchor, dispname: name, summary: "", parameters: null, class: kind === "class",
+    bases: null, sections: text ? [{ heading: null, type: "text", text }] : null,
+    init_sections: [], attributes_section: false, members: [], ...extra,
+  };
+}
+
+/** Write `dir/api.json`: each page (a module doc, named after its anchor
+ * without the package) listed under its `[title, pages]` section.
+ * @param {string} dir @param {[string, object[]][]} sections */
+function writeApiModel(dir, sections) {
+  const pages = Object.fromEntries(
+    sections.flatMap(([, docs]) => docs.map((doc) => [doc.name, { docs: [doc], groups: null }])),
+  );
+  const model = {
+    version: 1, package: "pkg", title: "API", pages,
+    sections: sections.map(([title, docs]) => ({ title, subtitle: null, desc: null, pages: docs.map((d) => d.name) })),
+  };
+  fs.writeFileSync(path.join(dir, "api.json"), JSON.stringify(model));
+}
+
 test("MyST navigation nests pages without changing their source-based URLs", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "docs-nav-test-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
@@ -137,7 +163,7 @@ test("MyST shared children and external-only groups do not override canonical ro
   fs.writeFileSync(path.join(source, "external.md"), "# External\n\n```{toctree}\nWebsite <https://example.com/>\n```\n");
   const apiSource = path.join(root, "api");
   fs.mkdirSync(apiSource);
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n");
+  writeApiModel(apiSource, []);
   const modules = [{ name: "fixture", sphinxRoot: source, indexFile: "index.md", markdown: true, apiSource, apiIndexFile: "api/index.md" }];
   const options = { outputRoot: output, publicRoot: path.join(root, "public") };
   convertModules(modules, options);
@@ -346,14 +372,12 @@ test("apiGroups splits an RST module's API sidebar into folders", (context) => {
     ".. toctree::", "   :caption: API Reference", "", "   api/pkg_intro", "",
   ].join("\n"));
   fs.writeFileSync(path.join(source, "page.rst"), "Page\n====\n\nUses :class:`~pkg.extensions.viz.Viewer`.\n");
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), [
-    "# API", "",
-    "## pkg.core", "", "[core](core.qmd)", "",
-    "## Pkg-Viz", "", "[extensions.viz](extensions.viz.qmd)", "",
-  ].join("\n"));
-  fs.writeFileSync(path.join(apiSource, "core.qmd"), "# core { #pkg.core }\n\nCore.\n");
-  fs.writeFileSync(path.join(apiSource, "extensions.viz.qmd"),
-    "# extensions.viz { #pkg.extensions.viz }\n\n### Viewer { #pkg.extensions.viz.Viewer }\n\nShows things.\n");
+  writeApiModel(apiSource, [
+    ["pkg.core", [apiDoc("module", "pkg.core", "Core.")]],
+    ["Pkg-Viz", [apiDoc("module", "pkg.extensions.viz", "", {
+      members: [apiDoc("class", "pkg.extensions.viz.Viewer", "Shows things.")],
+    })]],
+  ]);
   convertModules([{
     name: "pkg", sphinxRoot: source, indexFile: "index.rst", apiSource,
     apiGroups: { title: "Pkg", groups: [{ title: "Pkg-Extensions", dir: "extensions", prefix: "extensions." }] },
@@ -379,21 +403,14 @@ test("apiPagePerSection renders each API section as one page of module sections"
   fs.mkdirSync(apiSource);
   fs.writeFileSync(path.join(source, "index.rst"), "Docs\n====\n\n.. toctree::\n\n   page\n");
   fs.writeFileSync(path.join(source, "page.rst"), "Page\n====\n\nUses :class:`~pkg.multi.b.B` and :mod:`pkg.emb`.\n");
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), [
-    "# API", "",
-    "## pkg.core", "", "[core](core.qmd)", "",
-    "## pkg.emb", "", "[emb.dmet](emb.dmet.qmd)", "",
-    "## pkg.multi", "", "[multi.a](multi.a.qmd)", "[multi.b](multi.b.qmd)", "",
-    "## Pkg-Viz", "", "[extensions.viz](extensions.viz.qmd)", "[extensions.viz.fmo](extensions.viz.fmo.qmd)", "",
-  ].join("\n"));
   const mod = (/** @type {string} */ name, /** @type {string} */ cls) =>
-    `# ${name} { #pkg.${name} }\n\nAbout ${name}.\n\n## Classes\n\n### ${cls} { #pkg.${name}.${cls} }\n\nA class.\n`;
-  fs.writeFileSync(path.join(apiSource, "core.qmd"), mod("core", "Core"));
-  fs.writeFileSync(path.join(apiSource, "emb.dmet.qmd"), mod("emb.dmet", "Dmet"));
-  fs.writeFileSync(path.join(apiSource, "multi.a.qmd"), mod("multi.a", "A"));
-  fs.writeFileSync(path.join(apiSource, "multi.b.qmd"), mod("multi.b", "B"));
-  fs.writeFileSync(path.join(apiSource, "extensions.viz.qmd"), mod("extensions.viz", "Viewer"));
-  fs.writeFileSync(path.join(apiSource, "extensions.viz.fmo.qmd"), mod("extensions.viz.fmo", "FMO"));
+    apiDoc("module", `pkg.${name}`, `About ${name}.`, { members: [apiDoc("class", `pkg.${name}.${cls}`, "A class.")] });
+  writeApiModel(apiSource, [
+    ["pkg.core", [mod("core", "Core")]],
+    ["pkg.emb", [mod("emb.dmet", "Dmet")]],
+    ["pkg.multi", [mod("multi.a", "A"), mod("multi.b", "B")]],
+    ["Pkg-Viz", [mod("extensions.viz", "Viewer"), mod("extensions.viz.fmo", "FMO")]],
+  ]);
   convertModules([{
     name: "pkg", sphinxRoot: source, indexFile: "index.rst", apiSource, apiPagePerSection: true,
     apiGroups: { title: "Pkg", groups: [{ title: "Pkg-Extensions", dir: "extensions", prefix: "extensions." }] },
@@ -428,16 +445,21 @@ test("Python roles become MyST refs that keep Sphinx's display text", (context) 
     "method :meth:`~pkg.core.Thing.run`, titled :class:`a thing <pkg.core.Thing>`",
     "and missing :class:`pkg.core.Gone`.", "",
   ].join("\n"));
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n\n## pkg.core\n\n[core](core.qmd)\n");
-  fs.writeFileSync(path.join(apiSource, "core.qmd"), [
-    "# core { #pkg.core }", "",
-    "### Thing { #pkg.core.Thing }", "", "A thing.", "", "# WARNING not a heading", "",
-    "##### run { #pkg.core.Thing.run }", "", "Runs.", "",
-    "###### Warning {.doc-section .doc-section-warning}", "", "Careful.", "",
-    "###### Returns {.doc-section .doc-section-returns}", "", "Nothing.", "",
-    "### Sub { #pkg.core.Sub }", "",
-    "Bases: [`Thing`](#pkg.core._impl.Thing), [`Hidden`](#pkg.core._impl.Hidden)`[int]`", "",
-  ].join("\n"));
+  const run = apiDoc("function", "pkg.core.Thing.run", "", {
+    sections: [
+      { heading: null, type: "text", text: "Runs." },
+      { heading: "Warning", type: "text", text: "Careful." },
+      { heading: "Returns", type: "text", text: "Nothing." },
+    ],
+  });
+  const base = (/** @type {string} */ text, /** @type {string} */ name) =>
+    ({ text, name, path: `pkg.core._impl.${name}`, local: true });
+  writeApiModel(apiSource, [["pkg.core", [apiDoc("module", "pkg.core", "", {
+    members: [
+      apiDoc("class", "pkg.core.Thing", "A thing.\n\n# WARNING not a heading", { members: [run] }),
+      apiDoc("class", "pkg.core.Sub", "", { bases: [base("Thing", "Thing"), base("Hidden[int]", "Hidden")] }),
+    ],
+  })]]]);
   convertModules([{ name: "pkg", sphinxRoot: source, indexFile: "index.rst", apiSource }],
     { outputRoot: output, publicRoot: path.join(root, "public") });
   const page = fs.readFileSync(path.join(output, "pkg/page.mdx"), "utf8");
@@ -449,7 +471,7 @@ test("Python roles become MyST refs that keep Sphinx's display text", (context) 
   assert.match(fs.readFileSync(path.join(output, "pkg/api/pkg.core.mdx"), "utf8"), /^\\# WARNING not a heading$/m);
   // A napoleon admonition section becomes a callout, as on prose pages.
   assert.match(fs.readFileSync(path.join(output, "pkg/api/pkg.core.mdx"), "utf8"),
-    /<Callout type="warn">\n\nCareful\.\n\n<\/Callout>\n\n###### Returns\n/);
+    /<Callout type="warn">\n\nCareful\.\n\n<\/Callout>\n\n###### Returns \[!toc\]\n/);
   // Bases linked by canonical (private) path land where the class is documented.
   assert.match(fs.readFileSync(path.join(output, "pkg/api/pkg.core.mdx"), "utf8"),
     /^Bases: \[`Thing`\]\(#pkg\.core\.Thing\), `Hidden\[int\]`$/m);
@@ -467,8 +489,7 @@ test("labels atop nested Sphinx API pages point at their module's API page", (co
   fs.writeFileSync(path.join(source, "page.rst"), "Page\n====\n\nSee :ref:`the core <core-api>`.\n");
   fs.writeFileSync(path.join(source, "api/pkg/core.rst"),
     ".. _core-api:\n\npkg.core\n========\n\n.. automodule:: pkg.core.impl\n");
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n\n## pkg.core.impl\n\n[impl](core.impl.qmd)\n");
-  fs.writeFileSync(path.join(apiSource, "core.impl.qmd"), "# impl { #pkg.core.impl }\n\nText.\n");
+  writeApiModel(apiSource, [["pkg.core.impl", [apiDoc("module", "pkg.core.impl", "Text.")]]]);
   convertModules([{ name: "pkg", sphinxRoot: source, indexFile: "index.rst", apiSource }],
     { outputRoot: output, publicRoot: path.join(root, "public") });
   const page = fs.readFileSync(path.join(output, "pkg/page.mdx"), "utf8");
@@ -492,9 +513,9 @@ test("links to autosummary pages become API refs; paths re-entering the docs res
     "[gone](../api/generated/pkg.core.Gone.rst) and [other](../../sphinx/other.md).", "",
     "Bare [Thing too](../api/generated/pkg.core.Thing) and [the page](../api/pkg.core.md).", "",
   ].join("\n"));
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n\n## pkg.core\n\n[core](core.qmd)\n");
-  fs.writeFileSync(path.join(apiSource, "core.qmd"),
-    "# core { #pkg.core }\n\n### Thing { #pkg.core.Thing }\n\nA thing.\n");
+  writeApiModel(apiSource, [["pkg.core", [apiDoc("module", "pkg.core", "", {
+    members: [apiDoc("class", "pkg.core.Thing", "A thing.")],
+  })]]]);
   convertModules([{ name: "pkg", sphinxRoot: source, indexFile: "index.md", markdown: true, apiSource }],
     { outputRoot: output, publicRoot: path.join(root, "public") });
   const page = fs.readFileSync(path.join(output, "pkg/guide/page.mdx"), "utf8");
@@ -757,10 +778,7 @@ test("RST field lists in API docstrings become section headings", (context) => {
   fs.mkdirSync(source);
   fs.mkdirSync(apiSource);
   fs.writeFileSync(path.join(source, "index.md"), "# Docs\n");
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n\n## pkg.run\n\n[run](run.qmd)\n");
-  fs.writeFileSync(path.join(apiSource, "run.qmd"), [
-    "# run { #pkg.run }", "",
-    "##### process { #pkg.run.process }", "",
+  const method = apiDoc("function", "pkg.run.Runner.process", [
     "See the base method.", "",
     ":Keyword Arguments:",
     "    * `postprocess`:",
@@ -768,8 +786,11 @@ test("RST field lists in API docstrings become section headings", (context) => {
     "        (bool, default False)",
     "    * `seed`:",
     "        random seed", "",
-    "Trailing prose.", "",
+    "Trailing prose.",
   ].join("\n"));
+  writeApiModel(apiSource, [["pkg.run", [apiDoc("module", "pkg.run", "", {
+    members: [apiDoc("class", "pkg.run.Runner", "", { members: [method] })],
+  })]]]);
   convertModules([{ name: "fixture", sphinxRoot: source, indexFile: "index.md", markdown: true, apiSource }],
     { outputRoot: output, publicRoot: path.join(root, "public") });
   const generated = fs.readFileSync(path.join(output, "fixture/api/pkg.run.mdx"), "utf8");
@@ -787,9 +808,7 @@ test("RST math and code directives in API docstrings become MDX", (context) => {
   fs.mkdirSync(source);
   fs.mkdirSync(apiSource);
   fs.writeFileSync(path.join(source, "index.md"), "# Docs\n");
-  fs.writeFileSync(path.join(apiSource, "index.qmd"), "# API\n\n## pkg.prep\n\n[prep](prep.qmd)\n");
-  fs.writeFileSync(path.join(apiSource, "prep.qmd"), [
-    "# prep { #pkg.prep }", "",
+  writeApiModel(apiSource, [["pkg.prep", [apiDoc("module", "pkg.prep", [
     "Amplitudes satisfy :math:`\\sum_i |\\alpha_i|^2 = 1`. Prepares", "",
     ".. math::", "   :label: eq-prep", "",
     "    \\sum_i \\alpha_i |i\\rangle", "",
@@ -797,8 +816,8 @@ test("RST math and code directives in API docstrings become MDX", (context) => {
     ".. code-block:: python3", "",
     "    prep([1, 0])", "    if True:", "        pass", "",
     ".. currentmodule:: pkg.prep", "",
-    "Done.", "",
-  ].join("\n"));
+    "Done.",
+  ].join("\n"))]]]);
   convertModules([{ name: "fixture", sphinxRoot: source, indexFile: "index.md", markdown: true, apiSource }],
     { outputRoot: output, publicRoot: path.join(root, "public") });
   const generated = fs.readFileSync(path.join(output, "fixture/api/pkg.prep.mdx"), "utf8");

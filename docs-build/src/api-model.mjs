@@ -1,11 +1,10 @@
 // @ts-check
 /**
  * Render the API reference model (`api.json`, written by `apidoc/apidoc.py`)
- * into one Markdown page per documented module/object plus the API index.
- *
- * The pages keep the layout quartodoc produced (heading `{ #id }` anchors,
- * `{.doc-section}` section classes, member headings), so the existing API
- * conversion in generate.mjs applies unchanged.
+ * as Markdown: one page per documented module/object plus the API index.
+ * Headings carry Fumadocs `[#id]` anchors and admonition-style docstring
+ * sections become <Callout>s; generate.mjs then converts the docstrings' own
+ * markup and makes the result MDX-safe.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -30,6 +29,19 @@ import path from "node:path";
  *   sections: { title: string | null, subtitle: string | null, desc: string | null, pages: string[] }[],
  *   pages: Record<string, ApiPage>,
  * }} ApiModel
+ * @typedef {{
+ *   level?: number,
+ *   titleLevel?: number | null,
+ *   kindHeadings?: boolean,
+ *   callouts?: Record<string, string>,
+ *   link?: (path: string) => string | null,
+ * }} RenderOptions
+ *   `level`: heading level of the page's object (default 1). `titleLevel`: of
+ *   its own heading, or null to leave it out (default `level`). `kindHeadings`:
+ *   whether its members sit under `Classes`/`Functions`/... headings (default
+ *   true). `callouts`: <Callout> type by docstring section (`warning`,
+ *   `see-also`). `link`: the anchor a base class documented at `path` links
+ *   to, or null to leave it unlinked (default `path`).
  */
 
 export const API_MODEL_FILE = "api.json";
@@ -46,7 +58,25 @@ export function loadApiModel(dir) {
   return model;
 }
 
-/** Escape text for a Markdown table cell (quartodoc's `sanitize`).
+/** The index's titled sections with the pages under them (an untitled
+ * section's pages join the one before). Sections without pages are dropped.
+ * @param {ApiModel} model @returns {{ title: string, bases: string[] }[]} */
+export function apiSections(model) {
+  /** @type {{ title: string, bases: string[] }[]} */
+  const sections = [];
+  /** @type {{ title: string, bases: string[] } | null} */
+  let current = null;
+  for (const sec of model.sections) {
+    if (sec.title != null) {
+      current = { title: sec.title.trim(), bases: [] };
+      sections.push(current);
+    }
+    current?.bases.push(...sec.pages);
+  }
+  return sections.filter((s) => s.bases.length > 0);
+}
+
+/** Escape text for a Markdown table cell.
  * @param {string} val @param {{ allowMarkdown?: boolean, escapeQuotes?: boolean }} [opts] */
 function sanitize(val, { allowMarkdown = false, escapeQuotes = false } = {}) {
   let res = val.replaceAll("\n", " ").replaceAll("|", "\\|");
@@ -136,41 +166,53 @@ function renderSectionBody(section) {
   }
 }
 
-/** @param {string} title @param {number} level */
-function sectionHeading(title, level) {
-  const anchor = title.toLowerCase().replaceAll(" ", "-").replace(/[^a-zA-Z0-9-]+/g, "");
-  // Fumadocs leaves a heading ending in [!toc] out of the page's contents.
-  return `${"#".repeat(level)} ${title} [!toc] {.doc-section .doc-section-${anchor}}`;
+/** A heading's leading hashes; Markdown has no level below 6.
+ * @param {number} level */
+function hashes(level) {
+  return "#".repeat(Math.min(level, 6));
 }
 
-/** @param {ApiSection} section @param {number} level */
-function renderSection(section, level) {
+/** A heading for `text`; a dotted name (`pkg.mod`) is its own id, so `:ref:`
+ * labels can target it. @param {number} level @param {string} text */
+function plainHeading(level, text) {
+  const dotted = /^[A-Za-z_]\w*(?:\.\w+)+$/.test(text.trim());
+  return `${hashes(level)} ${dotted ? `${text.trim()} [#${text.trim()}]` : text}`;
+}
+
+/** @param {ApiSection} section @param {number} level @param {RenderOptions} opts */
+function renderSection(section, level, opts) {
   const body = renderSectionBody(section);
-  return section.heading ? `${sectionHeading(section.heading, level)}\n\n${body}` : body;
+  if (!section.heading) return body;
+  const kind = section.heading.toLowerCase().replaceAll(" ", "-").replace(/[^a-zA-Z0-9-]+/g, "");
+  const callout = opts.callouts?.[kind];
+  if (callout) return `<Callout type="${callout}">\n\n${body.trim()}\n\n</Callout>`;
+  // Fumadocs leaves a heading ending in [!toc] out of the page's contents.
+  return `${hashes(level)} ${section.heading} [!toc]\n\n${body}`;
 }
 
 /** Sphinx's `:show-inheritance:` line: a class's bases, those in its own
- * package linked by canonical path.
- * @param {ApiBase[]} bases */
-function basesLine(bases) {
+ * package linked to where they're documented.
+ * @param {ApiBase[]} bases @param {RenderOptions} opts */
+function basesLine(bases, opts) {
   const parts = bases.map((b) => {
-    if (!b.local) return `\`${b.text}\``;
+    const anchor = b.local ? (opts.link ? opts.link(b.path) : b.path) : null;
+    if (!anchor) return `\`${b.text}\``;
     // A generic base (`Base[T]`) links its name; its arguments stay code.
     const args = b.text !== b.name ? `\`${b.text.slice(b.name.length)}\`` : "";
-    return `[\`${b.name}\`](#${b.path})${args}`;
+    return `[\`${b.name}\`](#${anchor})${args}`;
   });
   return parts.length ? `Bases: ${parts.join(", ")}` : "";
 }
 
 /** An object's docstring; a class's also has its bases and `__init__` sections.
- * @param {ApiDoc} doc @param {number} level */
-function renderBody(doc, level) {
-  const docstring = doc.sections?.map((s) => renderSection(s, level)).join("\n\n") ?? null;
+ * @param {ApiDoc} doc @param {number} level @param {RenderOptions} opts */
+function renderBody(doc, level, opts) {
+  const docstring = doc.sections?.map((s) => renderSection(s, level, opts)).join("\n\n") ?? null;
   if (!doc.class) return docstring ?? "";
   return [
-    basesLine(doc.bases ?? []),
+    basesLine(doc.bases ?? [], opts),
     docstring,
-    ...doc.init_sections.map((s) => renderSection(s, level)),
+    ...doc.init_sections.map((s) => renderSection(s, level, opts)),
   ]
     .filter(Boolean)
     .join("\n\n");
@@ -211,106 +253,107 @@ function renderSignature(doc) {
   return `\`\`\`python\n${sig}\n\`\`\``;
 }
 
-/** @param {string} link @param {string} description */
-function summaryRow(link, description) {
-  return `| ${link} | ${sanitize(description, { allowMarkdown: true })} |`;
-}
-
-/** @param {ApiDoc} doc */
-function memberKind(doc) {
-  return doc.class ? "class" : doc.kind;
-}
-
-/** @param {ApiDoc} doc @param {number} level @returns {string} */
-function renderDoc(doc, level) {
-  const title = `${"#".repeat(level)} ${doc.name} { #${doc.anchor} }`;
-  const signature = renderSignature(doc);
-  const body = renderBody(doc, level + 1);
-  if (doc.kind !== "class" && doc.kind !== "module") {
-    return [title, signature, body].join("\n\n");
-  }
-  /** @type {string[]} */
-  const parts = [];
-  const sub = "#".repeat(level + 1);
-  const step = doc.flat ? 1 : 2;
+/** A class's or module's documented members by kind (`Classes`, `Methods`, ...).
+ * @param {ApiDoc} doc @returns {[string, ApiDoc[]][]} */
+function memberGroups(doc) {
+  if (doc.kind !== "class" && doc.kind !== "module") return [];
+  const kind = (/** @type {ApiDoc} */ m) => (m.class ? "class" : m.kind);
   /** @type {[string, ApiDoc[]][]} */
   const groups = [
-    ["Attributes", doc.members.filter((m) => memberKind(m) === "attribute")],
-    ["Classes", doc.members.filter((m) => memberKind(m) === "class")],
-    [doc.kind === "class" ? "Methods" : "Functions", doc.members.filter((m) => memberKind(m) === "function")],
+    ["Attributes", doc.members.filter((m) => kind(m) === "attribute")],
+    ["Classes", doc.members.filter((m) => kind(m) === "class")],
+    [doc.kind === "class" ? "Methods" : "Functions", doc.members.filter((m) => kind(m) === "function")],
   ];
-  for (const [name, members] of groups) {
-    // A docstring `Attributes:` section already documents them.
-    if (!members.length || (name === "Attributes" && doc.attributes_section)) continue;
-    const rows = members.map((m) => summaryRow(`[${m.name}](#${m.anchor})`, m.summary)).join("\n");
-    parts.push(`${sub} ${name} [!toc]\n\n| Name | Description |\n| --- | --- |\n${rows}`);
-    parts.push(...members.map((m) => renderDoc(m, level + step)));
-  }
-  return [title, signature, body, ...parts].join("\n\n");
+  // A docstring `Attributes:` section already documents them.
+  return groups.filter(([name, members]) => members.length && !(name === "Attributes" && doc.attributes_section));
 }
 
-// The member summary tables under `## Classes`/`## Methods`/...: each member is
-// documented in full below them, and the page's contents already list them.
-const SUMMARY_TABLE =
-  /^(#+ (?:Attributes|Classes|Methods|Functions) \[!toc\])\n\n\| Name \| Description \|\n\| --- \| --- \|\n(?:\|[^\n]*(?:\n|$))+/gm;
-const FENCE = /^(`{3,}|~{3,})/;
-const KIND_HEADING = /^## (?:Attributes|Classes|Functions|Exceptions)(?: \[!toc\])?\s*$/;
-const MEMBER_HEADING = /^### .*\{ #(?:\w+\.)*(\w+) \}\s*$/;
+/** A page's own members in a configured group, in order.
+ * @param {ApiDoc} doc @param {{ members: string[] }} group */
+function groupDocs(doc, group) {
+  const members = memberGroups(doc).flatMap(([, docs]) => docs);
+  return group.members.map((name) => members.filter((m) => m.name === name));
+}
 
-/** Re-order a module page's members (`###` blocks) under its groups' headings.
- * @param {string} text @param {{ title: string, members: string[] }[]} groups */
-function groupMembers(text, groups) {
+/** @param {ApiDoc} doc @param {number} level @param {RenderOptions} opts @param {boolean} [top] */
+function renderDoc(doc, level, opts, top = false) {
+  const titleLevel = top && opts.titleLevel !== undefined ? opts.titleLevel : level;
   /** @type {string[]} */
-  const preamble = [];
-  /** @type {Map<string, string[]>} */
-  const blocks = new Map();
-  let current = preamble;
-  /** @type {string | null} */
-  let fence = null;
-  for (const line of text.split("\n")) {
-    const f = line.match(FENCE);
-    if (f) {
-      fence = fence === f[1][0] ? null : fence || f[1][0];
-    } else if (fence === null) {
-      if (KIND_HEADING.test(line)) continue;
-      const m = line.match(MEMBER_HEADING);
-      if (m) {
-        if (!blocks.has(m[1])) blocks.set(m[1], []);
-        current = /** @type {string[]} */ (blocks.get(m[1]));
-      }
-    }
-    current.push(line);
+  const parts = titleLevel === null ? [] : [`${hashes(titleLevel)} ${doc.name} [#${doc.anchor}]`];
+  parts.push(renderSignature(doc), renderBody(doc, level + 1, opts));
+  const step = doc.flat ? 1 : 2;
+  for (const [name, members] of memberGroups(doc)) {
+    if (!top || opts.kindHeadings !== false) parts.push(`${hashes(level + 1)} ${name} [!toc]`);
+    parts.push(...members.map((m) => renderDoc(m, level + step, opts)));
   }
-  let out = `${preamble.join("\n").trimEnd()}\n\n`;
+  return parts.join("\n\n");
+}
+
+/** A module page whose members are listed under its configured groups.
+ * @param {ApiDoc} doc @param {NonNullable<ApiPage["groups"]>} groups @param {number} level @param {RenderOptions} opts */
+function renderGrouped(doc, groups, level, opts) {
+  let out = `${renderDoc({ ...doc, members: [] }, level, opts, true).trimEnd()}\n\n`;
   for (const group of groups) {
-    out += `## ${group.title}\n\n`;
-    for (const name of group.members) {
-      out += `${(blocks.get(name) ?? []).join("\n").trimEnd()}\n\n`;
+    out += `${plainHeading(level + 1, group.title)}\n\n`;
+    for (const docs of groupDocs(doc, group)) {
+      out += `${docs.map((m) => renderDoc(m, level + 2, opts)).join("\n\n").trimEnd()}\n\n`;
     }
   }
   return out;
 }
 
-/** One API page (`<base>.qmd` in quartodoc's layout).
- * @param {ApiPage} page @returns {string} */
-export function renderApiPage(page) {
-  const text = page.docs.map((doc) => renderDoc(doc, 1)).join("\n\n");
-  const stripped = text.replace(SUMMARY_TABLE, "$1\n\n");
-  return page.groups ? groupMembers(stripped, page.groups) : stripped;
+/** One API page. @param {ApiPage} page @param {RenderOptions} [opts] @returns {string} */
+export function renderApiPage(page, opts = {}) {
+  const level = opts.level ?? 1;
+  return page.docs
+    .map((doc) => (page.groups ? renderGrouped(doc, page.groups, level, opts) : renderDoc(doc, level, opts, true)))
+    .join("\n\n");
 }
 
-/** The API index: one `## <section>` per section, listing its pages.
- * @param {ApiModel} model @returns {string} */
-export function renderApiIndex(model) {
-  const sections = model.sections.map((sec) => {
-    const desc = sec.desc != null ? `\n\n${sec.desc}` : "";
-    const header =
-      sec.title != null ? `## ${sec.title}${desc}` : sec.subtitle != null ? `### ${sec.subtitle}${desc}` : "";
-    if (!sec.pages.length) return header;
-    const rows = sec.pages.flatMap((base) =>
-      model.pages[base].docs.map((doc) => summaryRow(`[${doc.name}](${base}.qmd#${doc.anchor})`, doc.summary)),
-    );
-    return `${header}\n\n${["| | |\n| --- | --- |", ...rows].join("\n")}`;
-  });
-  return `# ${model.title} {.doc .doc-index}\n\n${sections.join("\n\n")}`;
+/** Every heading anchor on a page with its level (as rendered at level 1),
+ * in page order. @param {ApiPage} page @returns {{ anchor: string, depth: number }[]} */
+export function apiAnchors(page) {
+  /** @type {{ anchor: string, depth: number }[]} */
+  const out = [];
+  const walk = (/** @type {ApiDoc} */ doc, /** @type {number} */ depth) => {
+    out.push({ anchor: doc.anchor, depth });
+    for (const [, members] of memberGroups(doc)) {
+      for (const m of members) walk(m, depth + (doc.flat ? 1 : 2));
+    }
+  };
+  for (const doc of page.docs) {
+    if (!page.groups) {
+      walk(doc, 1);
+      continue;
+    }
+    out.push({ anchor: doc.anchor, depth: 1 });
+    for (const group of page.groups) {
+      for (const docs of groupDocs(doc, group)) for (const m of docs) walk(m, 3);
+    }
+  }
+  return out;
+}
+
+/** The API index body: one `##` heading per section, listing its pages.
+ * @param {ApiModel} model @param {(base: string) => string} url a page's URL
+ * @returns {string} */
+export function renderApiIndex(model, url) {
+  return model.sections
+    .map((sec) => {
+      const desc = sec.desc != null ? `\n\n${sec.desc}` : "";
+      const header =
+        sec.title != null
+          ? `${plainHeading(2, sec.title)}${desc}`
+          : sec.subtitle != null
+            ? `${plainHeading(3, sec.subtitle)}${desc}`
+            : "";
+      if (!sec.pages.length) return header;
+      const rows = sec.pages.flatMap((base) =>
+        model.pages[base].docs.map(
+          (doc) => `| [${doc.name}](${url(base)}) | ${sanitize(doc.summary, { allowMarkdown: true })} |`,
+        ),
+      );
+      return `${header}\n\n${["| | |\n| --- | --- |", ...rows].join("\n")}`;
+    })
+    .join("\n\n");
 }

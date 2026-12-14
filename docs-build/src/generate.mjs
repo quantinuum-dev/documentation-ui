@@ -8,7 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import GithubSlugger from "github-slugger";
 
-import { loadApiModel, renderApiIndex, renderApiPage } from "./api-model.mjs";
+import { API_MODEL_FILE, apiAnchors, apiSections, loadApiModel, renderApiIndex, renderApiPage } from "./api-model.mjs";
 import { frontmatterFields, frozenNav, readNavContent } from "./frozen-nav.mjs";
 
 /**
@@ -744,9 +744,9 @@ function glossaryAnchors(md, terms) {
   return out.join("\n");
 }
 
-/** Build the Python-domain symbol index for a module from its quartodoc `.qmd`
- * pages (heading ids `### Name { #dotted.id }`), mapping each dotted id and its
- * short (last-segment) name to the routed API page URL + anchor. Mirrors the flat
+/** Build the Python-domain symbol index for a module from its API reference
+ * model, mapping each documented object's dotted id and its short
+ * (last-segment) name to the routed API page URL + anchor. Mirrors the flat
  * vs. foldered layout convertApi emits so the anchors resolve.
  * @param {DocsModule} mod
  * @returns {{ map: Map<string, XRef>, shortMap: Map<string, XRef> }} */
@@ -757,10 +757,9 @@ function buildApiSymbolIndex(mod) {
   const shortMap = new Map();
   /** @type {ApiSymbol[]} */
   const entries = [];
-  if (!mod.apiSource) return { map, shortMap, entries };
-  const indexText = apiPageText(mod.apiSource, "index");
-  if (indexText === null) return { map, shortMap, entries };
-  for (const sec of parseApiIndex(indexText)) {
+  const model = mod.apiSource ? apiModel(mod.apiSource) : null;
+  if (!model) return { map, shortMap, entries };
+  for (const sec of apiSections(model)) {
     const short = sec.title.replace(new RegExp(`^${mod.name}\\.`), "");
     const page = mod.markdown ? null : apiSectionPage(mod, sec);
     if (page?.label) {
@@ -769,24 +768,19 @@ function buildApiSymbolIndex(mod) {
       map.set(page.label.toLowerCase(), entry);
     }
     for (const base of sec.bases) {
-      // Nexus ingests one page per index.qmd section (file); lambeq uses a flat
-      // or foldered per-submodule layout.
+      // Nexus ingests one page per API section; the others use a flat or
+      // foldered per-submodule layout.
       const url = mod.markdown
         ? `/${M.routeBase}/${M.apiSubdir}/${sec.title}`.replace(/\/{2,}/g, "/")
         : (page?.url ??
           (sec.bases.length === 1
             ? rstApiPage(mod, base).url
             : `/${mod.name}/api/${mod.name}.${short}/${base.slice(short.length + 1)}`));
-      const text = apiPageText(mod.apiSource, base);
-      if (text === null) continue;
-      // Heading depth is quartodoc's only signal of what a symbol IS: `#` a
-      // module, `###` a class/function, `#####` one of its members.
-      const re = /^(#{1,6})\s+.*\{\s*#([\w.]+)\s*\}/gm;
-      let m;
-      while ((m = re.exec(text)) !== null) {
-        const id = m[2];
+      // Depth (as rendered at level 1): 1 a module, 3 a class/function, 5 one
+      // of its members.
+      for (const { anchor: id, depth } of apiAnchors(model.pages[base])) {
         const entry = { url, anchor: id };
-        entries.push({ id, url, anchor: id, depth: m[1].length });
+        entries.push({ id, url, anchor: id, depth });
         map.set(id.toLowerCase(), entry);
         const last = id.split(".").pop()?.toLowerCase();
         if (last && !shortMap.has(last)) shortMap.set(last, entry);
@@ -1140,7 +1134,7 @@ function renderBibEntries() {
  * Render the Sphinx `genindex` page body: an A–Z index of every documented API
  * symbol plus the glossary terms. Sphinx builds this from its object inventory,
  * so the source `genindex.rst` is only a title and converts to an empty page.
- * Quartodoc has no equivalent, but its heading anchors give us the same data.
+ * The API reference model gives us the same data.
  * @returns {string}
  */
 function renderGenIndex() {
@@ -5056,7 +5050,7 @@ function withFrontmatter(md, outPath) {
 }
 
 /**
- * Reduce leaked RST inline markup in quartodoc/griffe output to plain MDX. lambeq
+ * Reduce leaked RST inline markup in API docstrings to plain MDX. lambeq
  * docstrings are RST-style, but griffe passes their bodies through verbatim, so
  * interpreted roles (`:py:class:`~pkg.Cls``) and external-link syntax
  * (`` `text <url>`_ ``) survive into the API markdown. This renders them as short
@@ -5093,54 +5087,21 @@ function stripRstRoles(md) {
   );
 }
 
-/**
- * Rewrite quartodoc heading attributes on `.qmd` heading lines:
- *   `### Name { #pkg.mod.Name }`      -> `### Name [#pkg.mod.Name]` (Fumadocs id)
- *   `#### Parameters {.doc-section …}` -> `#### Parameters` (drop section classes)
- * The Fumadocs `[#id]` form (unlike `{#id}`) survives `mdxSafe`, so the summary
- * tables' in-page anchor links (`[X](#pkg.mod.X)`) keep resolving.
- * @param {string} md @returns {string}
- */
-function apiHeadings(md) {
-  return docSectionCallouts(resolveApiLinks(md))
-    .split("\n")
-    .map((line) => {
-      const h = line.match(/^(#{1,6})\s+(.*)$/);
-      if (!h) return line;
-      const idm = h[2].match(/^(.*?)\s*\{\s*#([\w.]+)\s*\}\s*$/);
-      if (idm) return `${h[1]} ${idm[1].trim()} [#${idm[2]}]`;
-      const cm = h[2].match(/^(.*?)\s*\{[.#][^}]*\}\s*$/);
-      if (cm) return `${h[1]} ${cm[1].trim()}`;
-      // Index-page module sections (`## lambeq.backend`) carry no attr; give them
-      // a stable dotted id so `:ref:` labels can target `…/api#lambeq.backend`.
-      const dotted = h[2].trim();
-      if (/^[A-Za-z_]\w*(?:\.\w+)+$/.test(dotted)) {
-        return `${h[1]} ${dotted} [#${dotted}]`;
-      }
-      return line;
-    })
-    .join("\n");
-}
-
-/** Point an API page's `#pkg.mod.Name` links (a class's bases, by canonical
- * path through private modules) at where the object is documented, falling back
- * to its name within the same package; unlinked when it isn't documented.
- * @param {string} md @returns {string} */
-function resolveApiLinks(md) {
-  return md.replace(/(?<!!)\[([^\]]*)\]\(#(\w+(?:\.\w+)+)\)(`[^`\n]+`)?/g, (full, text, id, args = "") => {
-    if (apiSymbolIndex.map.has(id.toLowerCase())) return full;
-    const root = id.split(".")[0];
-    const byName = /\._/.test(id) ? resolvePySymbol(id.split(".").pop() ?? "") : null;
-    const sym = resolvePySymbol(id) ?? (byName?.anchor.startsWith(`${root}.`) ? byName : null);
-    if (sym) return `[${text}](#${sym.anchor})${args}`;
-    // A generic base's name and arguments (`Base` `[T]`) rejoin as one code span.
-    return args && /^`[^`]+`$/.test(text) ? `${text.slice(0, -1)}${args.slice(1)}` : `${text}${args}`;
-  });
+/** Where a base class's canonical path (often through a private module) is
+ * documented: itself, else the object it resolves to, falling back to its name
+ * within the same package; null when it isn't documented.
+ * @param {string} id @returns {string | null} */
+function apiLink(id) {
+  if (apiSymbolIndex.map.has(id.toLowerCase())) return id;
+  const root = id.split(".")[0];
+  const byName = /\._/.test(id) ? resolvePySymbol(id.split(".").pop() ?? "") : null;
+  const sym = resolvePySymbol(id) ?? (byName?.anchor.startsWith(`${root}.`) ? byName : null);
+  return sym?.anchor ?? null;
 }
 
 /** Docstring sections Sphinx's napoleon renders as admonitions (`Warning:`,
- * `Note:`, `Danger:`, ...; `Notes:`/`Examples:` stay headings), by quartodoc's
- * `.doc-section-<kind>` class -> <Callout> type. @type {Record<string, string>} */
+ * `Note:`, `Danger:`, ...; `Notes:`/`Examples:` stay headings) -> <Callout>
+ * type. @type {Record<string, string>} */
 const DOC_SECTION_CALLOUT = {
   ...ADMONITION_TYPE,
   warnings: "warn",
@@ -5148,51 +5109,43 @@ const DOC_SECTION_CALLOUT = {
   todo: "info",
 };
 
-/** Replace quartodoc's admonition-style docstring sections (a heading tagged
- * `{.doc-section .doc-section-warning}` and the text up to the next heading at
- * its level or above) with <Callout>s, as admonitions on prose pages.
- * @param {string} md @returns {string} */
-function docSectionCallouts(md) {
-  const lines = md.split("\n");
-  /** @type {string[]} */
-  const out = [];
-  /** @param {string | null} fence @param {string} line */
-  const toggle = (fence, line) => {
-    const f = line.match(/^(`{3,}|~{3,})/);
-    if (!f) return fence;
-    return fence ? (fence === f[1][0] ? null : fence) : f[1][0];
-  };
+/** Options shared by every rendered API page. @type {import("./api-model.mjs").RenderOptions} */
+const API_RENDER = { callouts: DOC_SECTION_CALLOUT, link: apiLink };
+
+/** Convert the RST markup docstrings carry (field lists, directives, roles,
+ * inline math) on a rendered API page. @param {string} md @returns {string} */
+function docstringMarkup(md) {
+  return stripRstRoles(rstInlineMath(rstDocstringDirectives(rstFieldLists(md))));
+}
+
+/** Escape a docstring's `# ...` line (prose: RST has no `#` headings) on an
+ * API page rendered without its own H1. @param {string} md @returns {string} */
+function escapeDocstringH1(md) {
   /** @type {string | null} */
   let fence = null;
-  for (let i = 0; i < lines.length; i++) {
-    const h = fence
-      ? null
-      : lines[i].match(/^(#{1,6})\s+.*\{\.doc-section \.doc-section-([\w-]+)\}\s*$/);
-    const type = h && DOC_SECTION_CALLOUT[h[2]];
-    if (!h || !type) {
-      fence = toggle(fence, lines[i]);
-      out.push(lines[i]);
-      continue;
-    }
-    let j = i + 1;
-    /** @type {string | null} */
-    let inner = null;
-    for (; j < lines.length; j++) {
-      const level = inner ? null : lines[j].match(/^(#{1,6})\s/)?.[1].length;
-      if (level && level <= h[1].length) break;
-      inner = toggle(inner, lines[j]);
-    }
-    const body = lines.slice(i + 1, j).join("\n").trim();
-    out.push(`<Callout type="${type}">`, "", body, "", "</Callout>", "");
-    i = j - 1;
-  }
-  return out.join("\n");
+  return md
+    .split("\n")
+    .map((line) => {
+      const f = line.match(/^(`{3,}|~{3,})/);
+      if (f) fence = fence ? (fence === f[1][0] ? null : fence) : f[1][0];
+      else if (!fence && /^#\s/.test(line)) return `\\${line}`;
+      return line;
+    })
+    .join("\n");
+}
+
+/** A rendered API page (or the API index) as an MDX body.
+ * @param {string} md @returns {string} */
+function apiBodyMdx(md) {
+  return displayMath(
+    mdxSafe(convertDoctestExamples(escapeDocstringH1(docstringMarkup(md)))),
+  ).replace(/^\n+/, "");
 }
 
 /**
  * Convert RST inline-math roles (`:math:`…``) that leak from Sphinx-style
  * docstrings into KaTeX `$…$`. Sphinx packages (inquanto) write math in their
- * docstrings as `:math:` roles which griffe/quartodoc pass through verbatim.
+ * docstrings as `:math:` roles which griffe passes through verbatim.
  * The match is line-bounded (`[^`\n]`) so a docstring that forgets the closing
  * backtick (a real InQuanto source bug) can't swallow following lines; any
  * leftover `:math:` marker from such malformed source is then dropped along with
@@ -5220,7 +5173,7 @@ const RST_CODE_LANGS = {
 };
 
 /**
- * Convert the RST block directives that leak from docstrings into quartodoc
+ * Convert the RST block directives that leak from docstrings into API
  * pages: `.. math::` -> `$$` display math, `.. code-block::` / `.. code::` /
  * `.. testcode::` -> a fenced code block, and `.. currentmodule::` is dropped.
  * A directive's body is the following blank or more-indented lines.
@@ -5281,7 +5234,7 @@ function rstDocstringDirectives(md) {
 /**
  * Render generic RST field lists in docstrings (`:Keyword Arguments:` plus an
  * indented body) as a section heading one level below the enclosing symbol, like
- * quartodoc's own Parameters/Returns sections; Sphinx shows these as a labelled
+ * the API pages' own Parameters/Returns sections; Sphinx shows these as a labelled
  * field. The body is dedented, and a bullet whose description sits on the
  * following, deeper-indented lines keeps it as a separate paragraph under the
  * item rather than running it into the item text.
@@ -5340,87 +5293,21 @@ function rstFieldLists(md) {
 }
 
 /**
- * Convert a single API page to committable MDX: reduce RST
- * roles, rewrite heading ids, point cross-file `foo.qmd#id` links at the routed
- * page (via `urlMap`, which knows the flat-vs-foldered layout), drop the module
- * H1 (its title comes from frontmatter), and MDX-sanitise.
- * @param {string} text Page in quartodoc's layout (see apiPageText)
- * @param {string} title @param {DocsModule} mod
- * @param {Map<string,string>} [urlMap] base (page stem) -> routed page URL
+ * An API page as committable MDX. Its object's heading becomes the page title,
+ * so the page itself carries the object's id as a MyST label (a `:mod:` ref
+ * lands on this page, not the API index).
+ * @param {import("./api-model.mjs").ApiPage} page @param {string} title
  * @returns {string}
  */
-function convertApiQmd(text, title, mod, urlMap, asSection = false) {
-  const roled = stripRstRoles(
-    rstInlineMath(rstDocstringDirectives(rstFieldLists(text))),
-  );
-  const linked = apiHeadings(roled).replace(
-    /\]\(([\w.]+)\.qmd(?:#[\w.-]+)?\)/g,
-    (_f, base) =>
-      `](${urlMap?.get(base) ?? `/${mod.name}/api/${mod.name}.${base}`})`,
-  );
-  const lines = linked.split("\n");
-  const h1 = lines.findIndex((l) => /^#\s+/.test(l));
-  // A docstring's `# ...` line is prose (RST has no `#` headings), not a 2nd H1.
-  /** @type {string | null} */
-  let docFence = null;
-  for (let i = h1 + 1; i < lines.length; i++) {
-    const f = lines[i].match(/^(`{3,}|~{3,})/);
-    if (f) docFence = docFence ? (docFence === f[1][0] ? null : docFence) : f[1][0];
-    else if (!docFence && /^#\s/.test(lines[i])) lines[i] = `\\${lines[i]}`;
-  }
-  if (asSection) {
-    // One module of a multi-module page: its heading (with id) becomes an H2,
-    // and quartodoc's `## Classes`/`## Functions` groupings go.
-    if (h1 !== -1) lines[h1] = `#${lines[h1]}`;
-    /** @type {string | null} */
-    let fence = null;
-    const kept = lines.filter((l) => {
-      const f = l.match(/^(`{3,}|~{3,})/);
-      if (f) fence = fence ? (fence === f[1][0] ? null : fence) : f[1][0];
-      return fence !== null || !/^##\s+(Attributes|Classes|Functions|Exceptions)(?:\s+\[!toc\])?\s*$/.test(l);
-    });
-    return displayMath(mdxSafe(convertDoctestExamples(kept.join("\n")))).replace(/^\n+/, "");
-  }
-  // The module heading becomes the page title, so the page itself carries its
-  // id as a MyST label (a `:mod:` ref lands on this page, not the API index).
-  const moduleId = h1 === -1 ? undefined : lines[h1].match(/\[#([^\]\s]+)\]\s*$/)?.[1];
-  if (h1 !== -1) lines.splice(h1, 1);
-  const body = displayMath(
-    mdxSafe(convertDoctestExamples(lines.join("\n"))),
-  ).replace(/^\n+/, "");
-  const label = moduleId ? `(${moduleId})=\n\n` : "";
-  return `---\ntitle: ${JSON.stringify(title)}\n---\n\n${label}${body}`;
-}
-
-/**
- * Parse the API index (the "Function reference" manifest) into an
- * ordered list of `{ title, bases }` module groups, where each `base` is a
- * submodule page stem (e.g. `backend.grammar`). Empty groups (e.g. the skipped
- * `experimental` namespace) are dropped.
- * @param {string} text @returns {{ title: string, bases: string[] }[]}
- */
-function parseApiIndex(text) {
-  /** @type {{ title: string, bases: string[] }[]} */
-  const sections = [];
-  /** @type {{ title: string, bases: string[] } | null} */
-  let cur = null;
-  for (const line of text.split(/\r?\n/)) {
-    const h = line.match(/^##\s+(.+?)\s*$/);
-    if (h) {
-      cur = { title: h[1].trim(), bases: [] };
-      sections.push(cur);
-      continue;
-    }
-    const link = line.match(/\]\(([\w.]+)\.qmd(?:#[\w.-]+)?\)/);
-    if (link && cur) cur.bases.push(link[1]);
-  }
-  return sections.filter((s) => s.bases.length > 0);
+function apiPageMdx(page, title) {
+  const body = apiBodyMdx(renderApiPage(page, { ...API_RENDER, titleLevel: null }));
+  return `---\ntitle: ${JSON.stringify(title)}\n---\n\n(${page.docs[0].anchor})=\n\n${body}`;
 }
 
 /**
  * Render an `{eval-rst}` block made only of Sphinx autodoc directives (with an
- * optional `.. currentmodule::`) from the module's quartodoc pages
- * (`M.autodocSource`), one page per documented object. Returns null — falling
+ * optional `.. currentmodule::`) from the API reference model in
+ * `M.autodocSource`, one page per documented object. Returns null — falling
  * back to pandoc — when the block has other content or an object has no page.
  * @param {string} rst @returns {string | null} */
 function renderAutodoc(rst) {
@@ -5449,24 +5336,19 @@ function renderAutodoc(rst) {
 }
 
 /**
- * A quartodoc page for a fully-qualified object, as a prose fragment: its H1 is
+ * An API page for a fully-qualified object, as a prose fragment: its heading is
  * dropped (the signature names it) and its sections nest under the page's
- * subsection. quartodoc names pages relative to its package, so leading package
- * segments are tried off in turn.
+ * subsection. Pages are named relative to the documented package, so leading
+ * package segments are tried off in turn.
  * @param {string} fullName @returns {string | null} */
 function autodocPage(fullName) {
+  const model = apiModel(/** @type {string} */ (M.autodocSource));
   const parts = fullName.split(".");
-  for (let i = 0; i < parts.length; i++) {
-    const text = apiPageText(
-      /** @type {string} */ (M.autodocSource),
-      parts.slice(i).join("."),
-    );
-    if (text === null) continue;
-    const md = apiHeadings(stripRstRoles(rstInlineMath(text))).replace(
-      /^#\s+.*\n+/m,
-      "",
-    );
-    return demoteHeadings(md, 2).trim();
+  for (let i = 0; model && i < parts.length; i++) {
+    const page = model.pages[parts.slice(i).join(".")];
+    if (!page) continue;
+    const md = renderApiPage(page, { ...API_RENDER, level: 3, titleLevel: null });
+    return stripRstRoles(rstInlineMath(md)).trim();
   }
   return null;
 }
@@ -5474,47 +5356,25 @@ function autodocPage(fullName) {
 /** Cached API models by `api.json` path and modification time. @type {Map<string, import("./api-model.mjs").ApiModel | null>} */
 const apiModels = new Map();
 
-/**
- * An API reference page in quartodoc's page layout (`index` for the API
- * index): rendered from the directory's `api.json` when it has one, else read
- * from the `<base>.qmd` quartodoc wrote. Null when there is no such page.
- * @param {string} dir @param {string} base @returns {string | null} */
-function apiPageText(dir, base) {
-  const json = path.join(dir, "api.json");
+/** The API reference model in `dir`, or null when it has none.
+ * @param {string} dir */
+function apiModel(dir) {
+  const json = path.join(dir, API_MODEL_FILE);
   const key = fs.existsSync(json) ? `${json}:${fs.statSync(json).mtimeMs}` : dir;
   if (!apiModels.has(key)) apiModels.set(key, loadApiModel(dir));
-  const model = apiModels.get(key);
-  if (model) {
-    if (base === "index") return renderApiIndex(model);
-    const page = model.pages[base];
-    return page ? renderApiPage(page) : null;
-  }
-  const file = path.join(dir, `${base}.qmd`);
-  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+  return apiModels.get(key) ?? null;
 }
 
-/** The documented Python package (from `api.json`, or the legacy quartodoc
- * `_quarto.yml` beside `reference/`).
- * @param {DocsModule} mod @returns {string | null} */
+/** The documented Python package. @param {DocsModule} mod @returns {string | null} */
 function apiPackage(mod) {
-  if (!mod.apiSource) return null;
-  const model = fs.existsSync(mod.apiSource) ? loadApiModel(mod.apiSource) : null;
-  if (model) return model.package;
-  const config = path.join(mod.apiSource, "..", "_quarto.yml");
-  if (!fs.existsSync(config)) return null;
-  return (
-    fs.readFileSync(config, "utf8").match(/^\s+package:\s*(\S+)\s*$/m)?.[1] ??
-    null
-  );
+  return (mod.apiSource && apiModel(mod.apiSource)?.package) || null;
 }
 
 /**
- * Ingest a module's quartodoc-generated API markdown into `generated/<mod>/api/`.
+ * Render a module's API reference model into `generated/<mod>/api/`.
  * Single-submodule modules become a flat page (`api/<mod>.ansatz.mdx`); modules
  * with multiple submodules become a collapsible folder (`api/<mod>.backend/` with
- * `grammar.mdx`, … + a meta.json) so they don't flood the sidebar. Source pages
- * come straight from the `.qmd` (pipe tables + `{#id}` anchors intact); the earlier
- * `quarto render` gfm step is bypassed because it strips those ids.
+ * `grammar.mdx`, … + a meta.json) so they don't flood the sidebar.
  * Returns the ordered root-nav refs plus leaf sidebar labels for foldered pages.
  * @param {DocsModule} mod
  * @returns {{ navPages: string[], navTitles: [string, string][] }}
@@ -5522,8 +5382,8 @@ function apiPackage(mod) {
 function convertApi(mod) {
   const refDir = mod.apiSource;
   if (!refDir) return { navPages: [], navTitles: [] };
-  const indexText = apiPageText(refDir, "index");
-  if (indexText === null) {
+  const model = apiModel(refDir);
+  if (!model) {
     console.warn(
       `[generate-docs] ${mod.name}: api source not found: ${refDir}`,
     );
@@ -5531,7 +5391,7 @@ function convertApi(mod) {
   }
   const apiOut = path.join(outputRoot, mod.name, "api");
   fs.mkdirSync(apiOut, { recursive: true });
-  const sections = parseApiIndex(indexText);
+  const sections = apiSections(model);
 
   // Plan the layout first so the index page's cross-file links resolve to the
   // right (flat or foldered) URLs.
@@ -5592,27 +5452,24 @@ function convertApi(mod) {
     }
   }
 
+  const indexBody = apiBodyMdx(
+    renderApiIndex(model, (base) => urlMap.get(base) ?? `/${mod.name}/api/${mod.name}.${base}`),
+  );
   fs.writeFileSync(
     path.join(apiOut, "index.mdx"),
-    convertApiQmd(indexText, mod.apiTitle ?? "Function reference", mod, urlMap),
+    `---\ntitle: ${JSON.stringify(mod.apiTitle ?? "Function reference")}\n---\n\n${indexBody}`,
     "utf8",
   );
   for (const { bases, outRel, title, section, label } of pageWrites) {
-    const srcs = bases.map((base) => ({ base, text: apiPageText(refDir, base) }));
-    const missing = srcs.filter((src) => src.text === null);
-    for (const { base } of missing) {
-      console.warn(
-        `[generate-docs] ${mod.name}: api page missing: ${base}.qmd`,
-      );
-    }
-    if (missing.length) continue;
+    const pages = bases.map((base) => model.pages[base]);
     const dest = path.join(apiOut, outRel);
     fs.mkdirSync(path.dirname(dest), { recursive: true });
+    // A multi-module page has a section per module, headed by its name.
     const mdx = section
-      ? `---\ntitle: ${JSON.stringify(title)}\n---\n\n${label ? `(${label})=\n\n` : ""}${srcs
-          .map((src) => convertApiQmd(/** @type {string} */ (src.text), title, mod, urlMap, true))
+      ? `---\ntitle: ${JSON.stringify(title)}\n---\n\n${label ? `(${label})=\n\n` : ""}${pages
+          .map((page) => apiBodyMdx(renderApiPage(page, { ...API_RENDER, titleLevel: 2, kindHeadings: false })))
           .join("\n\n")}`
-      : convertApiQmd(/** @type {string} */ (srcs[0].text), title, mod, urlMap);
+      : apiPageMdx(pages[0], title);
     fs.writeFileSync(dest, mdx, "utf8");
   }
   for (const { dir, title, pages } of folderMetas) {
@@ -5654,7 +5511,7 @@ function convertApi(mod) {
 
 /** Output path (relative to the API dir) and routed URL of a single-page API
  * section in an RST module, honouring the module's `apiGroups`.
- * @param {DocsModule} mod @param {string} base quartodoc `.qmd` stem
+ * @param {DocsModule} mod @param {string} base API page name
  * @returns {{ group?: { title: string, dir: string, prefix: string }, outRel: string, url: string }} */
 function rstApiPage(mod, base) {
   const group = mod.apiGroups?.groups.find((g) => base.startsWith(g.prefix));
@@ -5692,7 +5549,7 @@ function apiSectionPage(mod, sec) {
  * Register the `.. _label:` anchors defined atop the Sphinx `api/lambeq.<mod>.rst`
  * pages (e.g. `backend-api`) into the cross-ref index, pointing at the generated
  * API index page's per-module section (`/<mod>/api#<mod>.<name>`). The `api/` tree
- * itself is skipped by collectRst (it's regenerated from quartodoc), so these
+ * itself is skipped by collectRst (it's generated from the API model), so these
  * labels are otherwise unknown to `resolveRoles`. A nested page (InQuanto's
  * `api/inquanto/embeddings.rst`) points at the API page of the module it titles,
  * else of the first one it documents; needs apiSymbolIndex built first.
@@ -5724,30 +5581,6 @@ function registerApiLabels(mod, index) {
       index.labels.set(label.toLowerCase(), target);
     }
   }
-}
-
-/** Demote every Markdown heading by `by` levels (fence-aware), capped at H6. Used
- * when concatenating several quartodoc item pages into one file so each item's H1
- * becomes a subsection.
- * @param {string} md @param {number} by @returns {string} */
-function demoteHeadings(md, by) {
-  /** @type {string | null} */
-  let fence = null;
-  return md
-    .split("\n")
-    .map((raw) => {
-      const fm = raw.match(/^(`{3,}|~{3,})/);
-      if (fm) {
-        if (!fence) fence = fm[1][0];
-        else if (fm[1][0] === fence) fence = null;
-        return raw;
-      }
-      if (fence) return raw;
-      const h = raw.match(/^(#{1,6})(\s+.*)$/);
-      if (!h) return raw;
-      return "#".repeat(Math.min(6, h[1].length + by)) + h[2];
-    })
-    .join("\n");
 }
 
 /**
@@ -5854,7 +5687,7 @@ function convertDoctestExamples(md) {
 
 /**
  * Convert an API-only module (no Sphinx prose): clean the route output, ingest
- * the quartodoc pages via convertNexusApi, then emit a grouped root meta.json.
+ * the API reference via convertNexusApi, then emit a grouped root meta.json.
  * Sections are split into a "pytket" group (titles like `pytket.circuit`) and an
  * "Extensions" group (titles like `pytket-quantinuum`) so the sidebar mirrors the
  * published /tket/api-docs/ layout.
@@ -5934,19 +5767,18 @@ function convertApiOnlyModule(mod) {
 }
 
 /**
- * Ingest the qnexus quartodoc `.qmd` pages into `generated/nexus/api/`, ONE MDX
- * page per nexus_api file (= per index.qmd section), concatenating that file's
- * member `.qmd`s. Single-member pages drop the item H1 (title from frontmatter);
- * multi-member pages demote each item so its symbol becomes a subsection. Heading
- * `{#id}` anchors are preserved and cross-file links point at the routed page.
+ * Render a markdown module's API reference model (qnexus, pytket) into
+ * `generated/<route>/api/`, ONE MDX page per API section, concatenating that
+ * section's pages. A single-page section drops its object's heading (the title
+ * comes from frontmatter); a multi-page one heads each object as a subsection.
  * @param {DocsModule} mod @param {DocIndex} index
  * @returns {{ navPages: string[], navTitles: [string, string][] }}
  */
 function convertNexusApi(mod, index) {
   const refDir = mod.apiSource;
   if (!refDir) return { navPages: [], navTitles: [] };
-  const indexText = apiPageText(refDir, "index");
-  if (indexText === null) {
+  const model = apiModel(refDir);
+  if (!model) {
     console.warn(
       `[generate-docs] ${mod.name}: api source not found: ${refDir}`,
     );
@@ -5955,50 +5787,23 @@ function convertNexusApi(mod, index) {
   const apiOut = M.apiSubdir
     ? path.join(outputRoot, M.routeBase, M.apiSubdir)
     : path.join(outputRoot, M.routeBase);
-  // Path segment prepended to member/link/nav refs ("api/" normally; empty for an
+  // Path segment prepended to member/nav refs ("api/" normally; empty for an
   // API-only module whose pages sit at the route root).
   const apiSeg = M.apiSubdir ? `${M.apiSubdir}/` : "";
   fs.mkdirSync(apiOut, { recursive: true });
-  const sections = parseApiIndex(indexText);
-  // Page stem -> the section file it lands on (for cross-file link rewriting).
-  /** @type {Map<string,string>} */
-  const baseToFile = new Map();
-  for (const sec of sections)
-    for (const b of sec.bases) baseToFile.set(b, sec.title);
-  /** @param {string} md */
-  const rewriteLinks = (md) =>
-    md.replace(
-      /\]\(([\w.]+)\.qmd(#[\w.:-]+)?\)/g,
-      (_f, base, anchor) =>
-        `](/${M.routeBase}/${apiSeg}${baseToFile.get(base) ?? base}${anchor ?? ""})`,
-    );
+  const sections = apiSections(model);
 
   /** @type {string[]} */
   const navPages = [`${apiSeg}index`];
   let count = 0;
   for (const sec of sections) {
-    const single = sec.bases.length === 1;
-    /** @type {string[]} */
-    const parts = [];
-    for (const base of sec.bases) {
-      const text = apiPageText(refDir, base);
-      if (text === null) {
-        console.warn(
-          `[generate-docs] ${mod.name}: api page missing: ${base}.qmd`,
-        );
-        continue;
-      }
-      let q = stripRstRoles(
-        rstInlineMath(rstDocstringDirectives(rstFieldLists(text))),
-      );
-      q = single
-        ? q.replace(/^#\s+.*$/m, "").replace(/^\n+/, "") // drop the lone module H1
-        : demoteHeadings(q, 1); // keep the symbol H1 as a subsection
-      parts.push(apiHeadings(q));
-      count += 1;
-    }
+    const opts = sec.bases.length === 1 ? { titleLevel: null } : { level: 2 };
+    const parts = sec.bases.map((base) =>
+      docstringMarkup(renderApiPage(model.pages[base], { ...API_RENDER, ...opts })).replace(/^\n+/, ""),
+    );
+    count += parts.length;
     const body = displayMath(
-      mdxSafe(convertDoctestExamples(rewriteLinks(parts.join("\n\n")))),
+      mdxSafe(convertDoctestExamples(parts.join("\n\n"))),
     ).replace(/^\n+/, "");
     fs.writeFileSync(
       path.join(apiOut, `${sec.title}.mdx`),

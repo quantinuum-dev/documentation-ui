@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { renderApiIndex, renderApiPage } from "./api-model.mjs";
+import { apiAnchors, apiSections, renderApiIndex, renderApiPage } from "./api-model.mjs";
 
 /** @returns {import("./api-model.mjs").ApiDoc} */
 function doc(overrides) {
@@ -73,7 +73,7 @@ test("API pages render signatures, sections and members", () => {
   assert.equal(
     renderApiPage({ docs: [mod], groups: null }),
     [
-      "# mod { #pkg.mod }",
+      "# mod [#pkg.mod]",
       "",
       "`mod`",
       "",
@@ -81,8 +81,7 @@ test("API pages render signatures, sections and members", () => {
       "",
       "## Classes [!toc]",
       "",
-      "",
-      "### Thing { #pkg.mod.Thing }",
+      "### Thing [#pkg.mod.Thing]",
       "",
       "```python\nmod.Thing()\n```",
       "",
@@ -92,14 +91,13 @@ test("API pages render signatures, sections and members", () => {
       "",
       "## Functions [!toc]",
       "",
-      "",
-      "### add { #pkg.mod.add }",
+      "### add [#pkg.mod.add]",
       "",
       "```python\nmod.add(a, /, b=1, **kwargs)\n```",
       "",
       "Add two numbers.",
       "",
-      "#### Parameters [!toc] {.doc-section .doc-section-parameters}",
+      "#### Parameters [!toc]",
       "",
       "| Name | Description |",
       "| --- | --- |",
@@ -107,6 +105,19 @@ test("API pages render signatures, sections and members", () => {
       "| `b` | Second \\| other.<br /> **Type:** `list[int]` **Default:** `1` |",
     ].join("\n"),
   );
+});
+
+test("render options place, drop and link headings", () => {
+  const warned = doc({ sections: [{ heading: "Warning", type: "text", text: "Careful.\n" }] });
+  const page = renderApiPage(
+    { docs: [doc({ ...mod, members: [Thing, warned] })], groups: null },
+    { level: 5, titleLevel: null, kindHeadings: false, callouts: { warning: "warn" }, link: () => null },
+  );
+  assert.doesNotMatch(page, /\[#pkg\.mod\]|Classes|Functions/);
+  // Levels past 6 stay at 6.
+  assert.match(page, /^###### Thing \[#pkg\.mod\.Thing\]$/m);
+  assert.match(page, /^Bases: `Base\[T\]`$/m);
+  assert.match(page, /^<Callout type="warn">\n\nCareful\.\n\n<\/Callout>$/m);
 });
 
 test("API page groups order members under their headings", () => {
@@ -117,8 +128,12 @@ test("API page groups order members under their headings", () => {
       { title: "Types", members: ["Thing"] },
     ],
   });
-  assert.match(page, /^## Functions\n\n### add \{ #pkg\.mod\.add \}[\s\S]*\n## Types\n\n### Thing /m);
-  assert.doesNotMatch(page, /\[!toc\]\n\n\n/);
+  assert.match(page, /^## Functions\n\n### add \[#pkg\.mod\.add\][\s\S]*\n## Types\n\n### Thing /m);
+  assert.doesNotMatch(page, /^## (?:Classes|Functions) \[!toc\]$/m);
+  assert.deepEqual(
+    apiAnchors({ docs: [mod], groups: [{ title: "Functions", members: ["add"] }] }),
+    [{ anchor: "pkg.mod", depth: 1 }, { anchor: "pkg.mod.add", depth: 3 }],
+  );
 });
 
 test("the API index lists each section's pages", () => {
@@ -126,11 +141,20 @@ test("the API index lists each section's pages", () => {
     version: 1,
     package: "pkg",
     title: "Function reference",
-    sections: [{ title: "pkg.mod", subtitle: null, desc: null, pages: ["mod"] }],
-    pages: { mod: { docs: [mod], groups: null } },
+    sections: [
+      { title: "pkg.mod", subtitle: null, desc: null, pages: ["mod"] },
+      { title: null, subtitle: "More", desc: null, pages: ["other"] },
+      { title: "Empty", subtitle: null, desc: null, pages: [] },
+    ],
+    pages: { mod: { docs: [mod], groups: null }, other: { docs: [add], groups: null } },
   };
   assert.equal(
-    renderApiIndex(model),
-    "# Function reference {.doc .doc-index}\n\n## pkg.mod\n\n| | |\n| --- | --- |\n| [mod](mod.qmd#pkg.mod) | The module. |",
+    renderApiIndex(model, (base) => `/api/${base}`),
+    [
+      "## pkg.mod [#pkg.mod]\n\n| | |\n| --- | --- |\n| [mod](/api/mod) | The module. |",
+      "### More\n\n| | |\n| --- | --- |\n| [add](/api/other) | Add two numbers. |",
+      "## Empty",
+    ].join("\n\n"),
   );
+  assert.deepEqual(apiSections(model), [{ title: "pkg.mod", bases: ["mod", "other"] }]);
 });
