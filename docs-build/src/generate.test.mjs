@@ -748,7 +748,7 @@ test("page titles drop pandoc's Markdown escapes", (context) => {
   assert.match(generated, /^title: "Krylov subspace & Green's functions"$/m);
 });
 
-test("RST field lists in quartodoc docstrings become section headings", (context) => {
+test("RST field lists in API docstrings become section headings", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "docs-api-fieldlist-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");
@@ -778,7 +778,7 @@ test("RST field lists in quartodoc docstrings become section headings", (context
   assert.doesNotMatch(generated, /:Keyword Arguments:/);
 });
 
-test("RST math and code directives in quartodoc docstrings become MDX", (context) => {
+test("RST math and code directives in API docstrings become MDX", (context) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "docs-api-rst-"));
   context.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = path.join(root, "source");

@@ -1,7 +1,7 @@
 """Extract a Python package's API reference as JSON for docs-build to render.
 
-Reads the ``quartodoc:`` section of a project's ``_quarto.yml`` (the layout
-format the projects already use) and writes ``<dir>/api.json``: the API index
+Reads a project's API layout (``api.yml``, in quartodoc's layout format) and
+writes ``reference/api.json``: the API index
 sections, the pages, the objects documented on each and their parsed
 docstrings. docs-build turns that into MDX, so this module only does what needs
 griffe: loading the package, choosing members and normalising docstrings.
@@ -474,7 +474,8 @@ def _parameters(obj, roots: set[str]) -> list[dict] | None:
 
 
 def _class_parameters(cls, roots: set[str]) -> list:
-    """``__init__``'s parameters, when it is defined in a documented package.
+    """``__init__``'s parameters, when the class defines it or inherits it from
+    a documented package.
 
     An ``__init__`` inherited from the standard library or a dependency (e.g.
     ``Enum``'s ``*args, **kwds``) would otherwise appear only when griffe
@@ -487,7 +488,7 @@ def _class_parameters(cls, roots: set[str]) -> list:
         owner = init.final_target if init.is_alias else init
     except Exception:
         return []
-    if owner.path.split(".")[0] not in roots:
+    if owner.parent.path != cls.path and owner.path.split(".")[0] not in roots:
         return []
     return list(owner.parameters)
 
@@ -597,10 +598,10 @@ def _walk_modules(mod, rel: str):
                 yield from _walk_modules(sub, sub_rel)
 
 
-def _expand_autosummary(qd: dict, loader: _Loader, *, complete: bool) -> None:
-    default = qd["package"]
+def _expand_autosummary(layout: dict, loader: _Loader, *, complete: bool) -> None:
+    default = layout["package"]
     covered = set()
-    for section in qd["sections"]:
+    for section in layout["sections"]:
         roots = section.pop("autosummary", None)
         if roots is None:
             continue
@@ -632,13 +633,13 @@ def _expand_autosummary(qd: dict, loader: _Loader, *, complete: bool) -> None:
             sys.exit(f"Add these modules to a section's autosummary: {', '.join(missing)}")
 
 
-def _expand_extra_members(qd: dict, loader: _Loader) -> None:
-    for section in qd["sections"]:
+def _expand_extra_members(layout: dict, loader: _Loader) -> None:
+    for section in layout["sections"]:
         for entry in section.get("contents", []):
             if not isinstance(entry, dict) or "extra_members" not in entry:
                 continue
             extra = entry.pop("extra_members")
-            package = entry.get("package") or qd["package"]
+            package = entry.get("package") or layout["package"]
             loader.ensure(package)
             mod = loader.collection[package][entry["name"]]
             entry["members"] = sorted((_exports(mod) or set()) | set(extra))
@@ -649,10 +650,10 @@ def _groups(page: str, doc: dict, groups: list[dict]) -> list[dict]:
     names = [m["anchor"].rsplit(".", 1)[-1] for m in _ordered_members(doc)]
     listed = [name for g in groups for name in g["members"] if name != "..."]
     if unknown := [name for name in listed if name not in names]:
-        sys.exit(f"{page}.qmd: groups list members it does not document: {', '.join(unknown)}")
+        sys.exit(f"{page}: groups list members it does not document: {', '.join(unknown)}")
     rest = [name for name in names if name not in listed]
     if rest and not any("..." in g["members"] for g in groups):
-        sys.exit(f"{page}.qmd: members in no group (add them, or '...'): {', '.join(rest)}")
+        sys.exit(f"{page}: members in no group (add them, or '...'): {', '.join(rest)}")
     return [
         {"title": g["title"], "members": [n for name in g["members"] for n in (rest if name == "..." else [name])]}
         for g in groups
@@ -675,10 +676,10 @@ def _member_kind(doc: dict) -> str:
 # Build ------------------------------------------------------------------------
 
 
-def _documented_roots(qd: dict, preload: tuple[str, ...]) -> set[str]:
+def _documented_roots(layout: dict, preload: tuple[str, ...]) -> set[str]:
     """Top-level packages the layout documents (by default or per section/entry)."""
-    names = [qd["package"], *preload]
-    for section in qd["sections"]:
+    names = [layout["package"], *preload]
+    for section in layout["sections"]:
         names.append(section.get("package"))
         for entry in section.get("contents", []):
             if isinstance(entry, dict):
@@ -686,8 +687,11 @@ def _documented_roots(qd: dict, preload: tuple[str, ...]) -> set[str]:
     return {name.split(".")[0] for name in names if name}
 
 
-def build(config: str = "_quarto.yml", *, complete: bool = False, preload: tuple[str, ...] = ()) -> None:
-    """Write ``<dir>/api.json`` for the ``quartodoc:`` layout in ``config``.
+_LAYOUT_KEYS = {"package", "parser", "title", "options", "sections"}
+
+
+def build(config: str = "api.yml", *, complete: bool = False, preload: tuple[str, ...] = ()) -> None:
+    """Write ``reference/api.json`` for the API layout in ``config``.
 
     ``complete`` checks the ``autosummary`` sections cover the whole package.
     ``preload`` modules are loaded (and their aliases resolved) before anything
@@ -695,9 +699,11 @@ def build(config: str = "_quarto.yml", *, complete: bool = False, preload: tuple
     ``import *``.
     """
     with open(config, encoding="utf-8") as f:
-        qd = yaml.safe_load(f)["quartodoc"]
+        layout = yaml.safe_load(f)
+    if unknown := set(layout) - _LAYOUT_KEYS:
+        sys.exit(f"{config}: unsupported keys: {', '.join(sorted(unknown))}")
 
-    loader = _Loader(qd.get("parser", "numpy"))
+    loader = _Loader(layout.get("parser", "numpy"))
     for module in preload:
         try:
             loader.griffe.load(module)
@@ -706,18 +712,18 @@ def build(config: str = "_quarto.yml", *, complete: bool = False, preload: tuple
     if preload:
         loader.griffe.resolve_aliases(implicit=True, external=False)
 
-    _expand_autosummary(qd, loader, complete=complete)
-    _expand_extra_members(qd, loader)
+    _expand_autosummary(layout, loader, complete=complete)
+    _expand_extra_members(layout, loader)
 
-    top = Options.parse(qd.get("options"))
-    roots = _documented_roots(qd, preload)
+    top = Options.parse(layout.get("options"))
+    roots = _documented_roots(layout, preload)
     sections = []
     pages: dict[str, dict] = {}
-    for section in qd["sections"]:
+    for section in layout["sections"]:
         if unknown := set(section) - {"title", "subtitle", "desc", "contents", "options", "package"}:
             sys.exit(f"Unsupported section keys: {', '.join(sorted(unknown))}")
-        package = section.get("package", qd["package"])
-        context = Options.parse(section["options"]) if section.get("options") else (top if qd.get("options") else None)
+        package = section.get("package", layout["package"])
+        context = Options.parse(section["options"]) if section.get("options") else (top if layout.get("options") else None)
         page_names = []
         for entry in section.get("contents", []):
             entry = {"name": entry} if isinstance(entry, str) else dict(entry)
@@ -739,12 +745,12 @@ def build(config: str = "_quarto.yml", *, complete: bool = False, preload: tuple
             }
         )
 
-    out_dir = Path(qd.get("dir", "reference"))
+    out_dir = Path("reference")
     out_dir.mkdir(parents=True, exist_ok=True)
     data = {
         "version": SCHEMA_VERSION,
-        "package": qd["package"],
-        "title": qd.get("title", "Function reference"),
+        "package": layout["package"],
+        "title": layout.get("title", "Function reference"),
         "sections": sections,
         "pages": pages,
     }

@@ -57,14 +57,14 @@ let logRoot = "";
  * @property {string} sphinxRoot Absolute path to the module's docs source tree.
  * @property {string} contentSubdir Subtree to convert ("" = the whole tree).
  * @property {string} indexFile Root toctree file, relative to `sphinxRoot`.
- * @property {string | null} apiSource Directory of quartodoc `.qmd` pages (null = no API docs).
- * @property {string} [autodocSource] Directory of quartodoc `.qmd` pages rendered in
+ * @property {string | null} apiSource Directory holding the API reference model (`api.json`; null = no API docs).
+ * @property {string} [autodocSource] Directory of an API reference model whose pages are rendered in
  *   place of prose `.. autofunction::`/`.. autoclass::` directives (no API section).
  * @property {string} [apiIndexFile] Prose overview for the API landing.
  * @property {string[]} [apiProsePages] Prose pages served alongside an API-only module.
  * @property {string} [apiTitle] API sidebar folder label, or the API index page title for RST modules.
  * @property {ApiGroups} [apiGroups] Split an RST module's API sidebar into collapsible folders.
- * @property {boolean} [apiPagePerSection] One API page per quartodoc section (as
+ * @property {boolean} [apiPagePerSection] One API page per API layout section (as
  *   Sphinx's hand-written API pages), instead of a folder for multi-module sections.
  * @property {boolean} [markdown] Prose is MyST markdown rather than RST.
  * @property {string[]} [skipDirs] Module-specific directories to skip.
@@ -103,7 +103,7 @@ let logRoot = "";
 /**
  * Sidebar grouping for an RST module's API pages, like Sphinx's per-hub API
  * toctrees. The `api/` folder (index: the API landing) is labelled `title`; each
- * group collects the single-page sections whose quartodoc stem starts with
+ * group collects the single-page sections whose page stem starts with
  * `prefix` into `api/<dir>/<rest-of-stem>`, labelled by the section title.
  *
  * @typedef {object} ApiGroups
@@ -132,15 +132,15 @@ let logRoot = "";
 let M;
 
 // `version.rst` files are include-only partials (skipped); `api/` is Sphinx
-// autodoc (needs quartodoc, not pandoc) — skipped until the API pipeline lands.
+// autodoc (needs the API reference, not pandoc) — skipped until the API pipeline lands.
 // `README.md`/`DEVELOPMENT.md` are repo docs (excluded by Sphinx conf), never pages.
 const SKIP_BASENAMES = new Set(["version.rst", "README.md", "DEVELOPMENT.md"]);
 
 /**
  * Recursively collect convertible source files (prose + `.ipynb` notebooks) under
  * `dir`, skipping hidden dirs (`.git`, `.venv`, myst-nb's `.jupyter_cache`, ...),
- * build/theme dirs and Sphinx autodoc (`api/`, which needs
- * quartodoc, not pandoc). Prose is `.rst` by default, or `.md` for MyST-markdown
+ * build/theme dirs and Sphinx autodoc (`api/`, which the generated API
+ * reference replaces). Prose is `.rst` by default, or `.md` for MyST-markdown
  * modules (`M.markdown`); `M.skipDirs` adds module-specific excludes.
  * @param {string} dir @param {string[]} out
  */
@@ -3187,7 +3187,7 @@ function rewriteDocLinks(md, currentRelNoExt, index) {
       .split(path.sep)
       .join("/");
     if (!index.titles.has(rel)) {
-      // A hand-written API page (`api/std.md`) replaced by its quartodoc page.
+      // A hand-written API page (`api/std.md`) replaced by its generated API page.
       const api = `/${M.routeBase}/${rel}`;
       if (!apiSymbolIndex.entries.some((e) => e.url === api)) return full;
       return docLink(text, rel, currentRelNoExt, anchor ?? "", path.posix.basename(rel));
@@ -5493,10 +5493,10 @@ function apiPageText(dir, base) {
   return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
 }
 
-/** The documented Python package (from `api.json`, or quartodoc's `_quarto.yml`
- * beside `reference/`).
+/** The documented Python package (from `api.json`, or the legacy quartodoc
+ * `_quarto.yml` beside `reference/`).
  * @param {DocsModule} mod @returns {string | null} */
-function quartodocPackage(mod) {
+function apiPackage(mod) {
   if (!mod.apiSource) return null;
   const model = fs.existsSync(mod.apiSource) ? loadApiModel(mod.apiSource) : null;
   if (model) return model.package;
@@ -6038,7 +6038,7 @@ function convertNexusApi(mod, index) {
   // Guarantee body text: an index-only overview (just a toctree) collapses to its
   // lone H1, which Fumadocs won't register as a routable folder-index page.
   if (!overview.replace(/^#.*$/gm, "").trim()) {
-    overview = `# ${mod.apiTitle ?? mod.name}\n\nPython API reference for the \`${quartodocPackage(mod) ?? mod.name}\` package.`;
+    overview = `# ${mod.apiTitle ?? mod.name}\n\nPython API reference for the \`${apiPackage(mod) ?? mod.name}\` package.`;
   }
   fs.writeFileSync(
     path.join(apiOut, "index.mdx"),
@@ -6130,7 +6130,7 @@ function planMystNav(files) {
   outputMap = new Map();
   sidebarOnly = new Map();
   // Source-rel (no ext) of the module's API index page, if any; its toctree entry
-  // is a placeholder for the quartodoc-generated `api` folder.
+  // is a placeholder for the generated `api` folder.
   const apiIndexRel = M.apiIndexFile
     ? M.apiIndexFile.replace(/\.md$/, "")
     : null;
@@ -6274,7 +6274,7 @@ function planMystNav(files) {
         nodes.push(node);
       }
       else if (apiIndexRel && crel === apiIndexRel) {
-        // The API index page is skipped (quartodoc generates the API instead);
+        // The API index page is skipped (the API reference is generated instead);
         // leave a placeholder so emitMystNavMetas drops the generated `api` folder
         // in at this position.
         nodes.push({
@@ -7136,7 +7136,7 @@ function convertModule(mod) {
     );
 
   // API-only module (e.g. the tket API reference): no Sphinx prose to walk — the
-  // whole sidebar comes from the quartodoc project. Clean the route output, ingest
+  // whole sidebar comes from the API reference. Clean the route output, ingest
   // the API pages, and emit a grouped meta.json (pytket core vs extensions).
   if (mod.apiOnly) {
     convertApiOnlyModule(mod);
@@ -7478,7 +7478,7 @@ function convertModule(mod) {
     }
   };
 
-  // Ingest quartodoc-generated API markdown into generated/<mod>/api/ (must run
+  // Ingest the generated API reference into generated/<mod>/api/ (must run
   // before the meta pass so the API sidebar section resolves to real pages). The
   // returned refs are listed flat under the root nav's own `API` section below.
   const { navPages: apiNavPages, navTitles: apiNavTitles } =
@@ -7703,7 +7703,7 @@ function convertModule(mod) {
         // per-top-level-module names (lambeq's `api/lambeq.backend`) or, for
         // inquanto, the `inquanto_api_intro` / `inquanto-ext_api_intro` toctree
         // hubs. Emit the caption's own section (`---API---` / `---API Reference---`)
-        // with the quartodoc-generated pages listed flat, instead of a nested
+        // with the generated API pages listed flat, instead of a nested
         // collapsible folder or dead links.
         if (
           mod.apiSource &&

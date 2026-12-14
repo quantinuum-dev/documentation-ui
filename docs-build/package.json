@@ -2,7 +2,7 @@
   "name": "@quantinuum/docs-build",
   "version": "0.1.0",
   "private": false,
-  "description": "Converts Quantinuum product documentation (Sphinx RST/MyST, Jupyter notebooks, quartodoc API reference) into Fumadocs MDX.",
+  "description": "Converts Quantinuum product documentation (Sphinx RST/MyST, Jupyter notebooks, Python API reference) into Fumadocs MDX.",
   "type": "module",
   "license": "ISC",
   "files": [

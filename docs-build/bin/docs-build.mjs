@@ -21,9 +21,9 @@
 //       "sourceDir": "docs",              // notebooks + index live here
 //       "indexFile": "index.rst",
 //       "mergedProse": "docs",            // committed MDX staged into the output
-//       "quartodoc": "quartodoc",         // API reference project (uv) whose build_api.py
+//       "apiProject": "api-docs",         // API reference project (uv) whose build_api.py
 //                                         // writes <apiSource>/api.json (see apidoc/)
-//       "apiSource": "quartodoc/reference",
+//       "apiSource": "api-docs/reference",
 //       "execute": { "project": "." },    // optional: run notebooks in this uv project
 //       "sourceGenerators": "docs-generators.json" // optional: scripts writing pages first
 //     }]
@@ -117,7 +117,7 @@ const resolve = (p) => (p ? path.resolve(configDir, p) : undefined);
 const outDir = resolve(config.outDir ?? "build/mdx");
 
 const modules = (config.modules ?? []).map((entry) => {freezeNav
-  const { sourceDir, quartodoc, ...rest } = entry;
+  const { sourceDir, apiProject, ...rest } = entry;
   return {
     contentSubdir: "",
     ...rest,
@@ -134,7 +134,7 @@ const modules = (config.modules ?? []).map((entry) => {freezeNav
       ? { ...entry.executeBlocks, project: resolve(entry.executeBlocks.project) }
       : undefined,
     sourceGenerators: resolve(entry.sourceGenerators),
-    quartodoc: resolve(quartodoc),
+    apiProject: resolve(apiProject),
   };
 });
 
@@ -148,12 +148,12 @@ for (const mod of modules) {
 }
 
 for (const mod of modules) {
-  if (!mod.quartodoc || skipApi) continue;
+  if (!mod.apiProject || skipApi) continue;
   console.log(`docs-build: ${mod.name}: building the API reference`);
-  fs.rmSync(path.join(mod.quartodoc, "reference"), { recursive: true, force: true });
+  fs.rmSync(path.join(mod.apiProject, "reference"), { recursive: true, force: true });
   // build_api.py imports the extractor from this package.
   const result = spawnSync("uv", ["run", "--frozen", "python", "build_api.py"], {
-    cwd: mod.quartodoc,
+    cwd: mod.apiProject,
     stdio: "inherit",
     env: {
       ...process.env,
@@ -168,7 +168,7 @@ for (const mod of modules) {
 }
 
 convertModules(
-  modules.map(({ quartodoc, ...mod }) => mod),
+  modules.map(({ apiProject, ...mod }) => mod),
   {
     outputRoot: path.join(outDir, "content"),
     publicRoot: path.join(outDir, "public"),
