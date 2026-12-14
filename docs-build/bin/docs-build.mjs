@@ -4,7 +4,7 @@
 //
 //   docs-build                      use ./docs-build.config.json
 //   docs-build --config <file>      use another config
-//   docs-build --skip-api           reuse the existing quartodoc output
+//   docs-build --skip-api           reuse the existing API reference (api.json)
 //   docs-build --freeze <globs>     also re-freeze these RST pages (comma-separated
 //                                   page globs, e.g. '**') into each module's
 //                                   mergedProse dir; --freeze-nav also writes
@@ -21,7 +21,8 @@
 //       "sourceDir": "docs",              // notebooks + index live here
 //       "indexFile": "index.rst",
 //       "mergedProse": "docs",            // committed MDX staged into the output
-//       "quartodoc": "quartodoc",         // quartodoc project (uv) to build
+//       "quartodoc": "quartodoc",         // API reference project (uv) whose build_api.py
+//                                         // writes <apiSource>/api.json (see apidoc/)
 //       "apiSource": "quartodoc/reference",
 //       "execute": { "project": "." },    // optional: run notebooks in this uv project
 //       "sourceGenerators": "docs-generators.json" // optional: scripts writing pages first
@@ -40,7 +41,7 @@ import { fileURLToPath } from "node:url";
 import { convertModules } from "../src/generate.mjs";
 
 const packageDir = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const quartodocCommon = path.join(packageDir, "quartodoc");
+const apidocDir = path.join(packageDir, "apidoc");
 
 if (process.argv[2] === "cutover") {
   const args = process.argv.slice(3);
@@ -148,15 +149,15 @@ for (const mod of modules) {
 
 for (const mod of modules) {
   if (!mod.quartodoc || skipApi) continue;
-  console.log(`docs-build: ${mod.name}: building the API reference (quartodoc)`);
+  console.log(`docs-build: ${mod.name}: building the API reference`);
   fs.rmSync(path.join(mod.quartodoc, "reference"), { recursive: true, force: true });
-  // build_api.py imports the shared renderer patches from this package.
+  // build_api.py imports the extractor from this package.
   const result = spawnSync("uv", ["run", "--frozen", "python", "build_api.py"], {
     cwd: mod.quartodoc,
     stdio: "inherit",
     env: {
       ...process.env,
-      PYTHONPATH: [quartodocCommon, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
+      PYTHONPATH: [apidocDir, process.env.PYTHONPATH].filter(Boolean).join(path.delimiter),
     },
   });
   if (result.error) {

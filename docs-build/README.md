@@ -1,6 +1,7 @@
 # @quantinuum/docs-build
 
-Converts Sphinx RST/MyST, Jupyter notebooks and quartodoc API reference into
+Converts Sphinx RST/MyST, Jupyter notebooks and Python API references (extracted
+with griffe by [`apidoc/apidoc.py`](apidoc/apidoc.py)) into
 Fumadocs MDX. CLI usage is at the top of [`bin/docs-build.mjs`](bin/docs-build.mjs);
 module options are the `DocsModule` typedef in [`src/generate.mjs`](src/generate.mjs).
 

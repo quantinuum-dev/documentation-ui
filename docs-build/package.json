@@ -8,7 +8,7 @@
   "files": [
     "bin",
     "src",
-    "quartodoc"
+    "apidoc"
   ],
   "bin": {
     "docs-build": "./bin/docs-build.mjs"

@@ -8,6 +8,7 @@ import { fileURLToPath } from "node:url";
 
 import GithubSlugger from "github-slugger";
 
+import { loadApiModel, renderApiIndex, renderApiPage } from "./api-model.mjs";
 import { frontmatterFields, frozenNav, readNavContent } from "./frozen-nav.mjs";
 
 /**
@@ -757,9 +758,9 @@ function buildApiSymbolIndex(mod) {
   /** @type {ApiSymbol[]} */
   const entries = [];
   if (!mod.apiSource) return { map, shortMap, entries };
-  const indexPath = path.join(mod.apiSource, "index.qmd");
-  if (!fs.existsSync(indexPath)) return { map, shortMap, entries };
-  for (const sec of parseApiIndex(indexPath)) {
+  const indexText = apiPageText(mod.apiSource, "index");
+  if (indexText === null) return { map, shortMap, entries };
+  for (const sec of parseApiIndex(indexText)) {
     const short = sec.title.replace(new RegExp(`^${mod.name}\\.`), "");
     const page = mod.markdown ? null : apiSectionPage(mod, sec);
     if (page?.label) {
@@ -776,13 +777,12 @@ function buildApiSymbolIndex(mod) {
           (sec.bases.length === 1
             ? rstApiPage(mod, base).url
             : `/${mod.name}/api/${mod.name}.${short}/${base.slice(short.length + 1)}`));
-      const qmd = path.join(mod.apiSource, `${base}.qmd`);
-      if (!fs.existsSync(qmd)) continue;
+      const text = apiPageText(mod.apiSource, base);
+      if (text === null) continue;
       // Heading depth is quartodoc's only signal of what a symbol IS: `#` a
       // module, `###` a class/function, `#####` one of its members.
       const re = /^(#{1,6})\s+.*\{\s*#([\w.]+)\s*\}/gm;
       let m;
-      const text = fs.readFileSync(qmd, "utf8");
       while ((m = re.exec(text)) !== null) {
         const id = m[2];
         const entry = { url, anchor: id };
@@ -5340,19 +5340,18 @@ function rstFieldLists(md) {
 }
 
 /**
- * Convert a single quartodoc `.qmd` API page to committable MDX: reduce RST
+ * Convert a single API page to committable MDX: reduce RST
  * roles, rewrite heading ids, point cross-file `foo.qmd#id` links at the routed
  * page (via `urlMap`, which knows the flat-vs-foldered layout), drop the module
  * H1 (its title comes from frontmatter), and MDX-sanitise.
- * @param {string} src @param {string} title @param {DocsModule} mod
- * @param {Map<string,string>} [urlMap] base (`.qmd` stem) -> routed page URL
+ * @param {string} text Page in quartodoc's layout (see apiPageText)
+ * @param {string} title @param {DocsModule} mod
+ * @param {Map<string,string>} [urlMap] base (page stem) -> routed page URL
  * @returns {string}
  */
-function convertApiQmd(src, title, mod, urlMap, asSection = false) {
+function convertApiQmd(text, title, mod, urlMap, asSection = false) {
   const roled = stripRstRoles(
-    rstInlineMath(
-      rstDocstringDirectives(rstFieldLists(fs.readFileSync(src, "utf8"))),
-    ),
+    rstInlineMath(rstDocstringDirectives(rstFieldLists(text))),
   );
   const linked = apiHeadings(roled).replace(
     /\]\(([\w.]+)\.qmd(?:#[\w.-]+)?\)/g,
@@ -5394,18 +5393,18 @@ function convertApiQmd(src, title, mod, urlMap, asSection = false) {
 }
 
 /**
- * Parse the quartodoc `index.qmd` (the "Function reference" manifest) into an
+ * Parse the API index (the "Function reference" manifest) into an
  * ordered list of `{ title, bases }` module groups, where each `base` is a
- * submodule `.qmd` stem (e.g. `backend.grammar`). Empty groups (e.g. the skipped
+ * submodule page stem (e.g. `backend.grammar`). Empty groups (e.g. the skipped
  * `experimental` namespace) are dropped.
- * @param {string} indexPath @returns {{ title: string, bases: string[] }[]}
+ * @param {string} text @returns {{ title: string, bases: string[] }[]}
  */
-function parseApiIndex(indexPath) {
+function parseApiIndex(text) {
   /** @type {{ title: string, bases: string[] }[]} */
   const sections = [];
   /** @type {{ title: string, bases: string[] } | null} */
   let cur = null;
-  for (const line of fs.readFileSync(indexPath, "utf8").split(/\r?\n/)) {
+  for (const line of text.split(/\r?\n/)) {
     const h = line.match(/^##\s+(.+?)\s*$/);
     if (h) {
       cur = { title: h[1].trim(), bases: [] };
@@ -5458,23 +5457,49 @@ function renderAutodoc(rst) {
 function autodocPage(fullName) {
   const parts = fullName.split(".");
   for (let i = 0; i < parts.length; i++) {
-    const file = path.join(
+    const text = apiPageText(
       /** @type {string} */ (M.autodocSource),
-      `${parts.slice(i).join(".")}.qmd`,
+      parts.slice(i).join("."),
     );
-    if (!fs.existsSync(file)) continue;
-    const md = apiHeadings(
-      stripRstRoles(rstInlineMath(fs.readFileSync(file, "utf8"))),
-    ).replace(/^#\s+.*\n+/m, "");
+    if (text === null) continue;
+    const md = apiHeadings(stripRstRoles(rstInlineMath(text))).replace(
+      /^#\s+.*\n+/m,
+      "",
+    );
     return demoteHeadings(md, 2).trim();
   }
   return null;
 }
 
-/** The Python package named in the quartodoc project's `_quarto.yml` (beside `reference/`).
+/** Cached API models by `api.json` path and modification time. @type {Map<string, import("./api-model.mjs").ApiModel | null>} */
+const apiModels = new Map();
+
+/**
+ * An API reference page in quartodoc's page layout (`index` for the API
+ * index): rendered from the directory's `api.json` when it has one, else read
+ * from the `<base>.qmd` quartodoc wrote. Null when there is no such page.
+ * @param {string} dir @param {string} base @returns {string | null} */
+function apiPageText(dir, base) {
+  const json = path.join(dir, "api.json");
+  const key = fs.existsSync(json) ? `${json}:${fs.statSync(json).mtimeMs}` : dir;
+  if (!apiModels.has(key)) apiModels.set(key, loadApiModel(dir));
+  const model = apiModels.get(key);
+  if (model) {
+    if (base === "index") return renderApiIndex(model);
+    const page = model.pages[base];
+    return page ? renderApiPage(page) : null;
+  }
+  const file = path.join(dir, `${base}.qmd`);
+  return fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
+}
+
+/** The documented Python package (from `api.json`, or quartodoc's `_quarto.yml`
+ * beside `reference/`).
  * @param {DocsModule} mod @returns {string | null} */
 function quartodocPackage(mod) {
   if (!mod.apiSource) return null;
+  const model = fs.existsSync(mod.apiSource) ? loadApiModel(mod.apiSource) : null;
+  if (model) return model.package;
   const config = path.join(mod.apiSource, "..", "_quarto.yml");
   if (!fs.existsSync(config)) return null;
   return (
@@ -5497,8 +5522,8 @@ function quartodocPackage(mod) {
 function convertApi(mod) {
   const refDir = mod.apiSource;
   if (!refDir) return { navPages: [], navTitles: [] };
-  const indexPath = path.join(refDir, "index.qmd");
-  if (!fs.existsSync(indexPath)) {
+  const indexText = apiPageText(refDir, "index");
+  if (indexText === null) {
     console.warn(
       `[generate-docs] ${mod.name}: api source not found: ${refDir}`,
     );
@@ -5506,7 +5531,7 @@ function convertApi(mod) {
   }
   const apiOut = path.join(outputRoot, mod.name, "api");
   fs.mkdirSync(apiOut, { recursive: true });
-  const sections = parseApiIndex(indexPath);
+  const sections = parseApiIndex(indexText);
 
   // Plan the layout first so the index page's cross-file links resolve to the
   // right (flat or foldered) URLs.
@@ -5569,15 +5594,15 @@ function convertApi(mod) {
 
   fs.writeFileSync(
     path.join(apiOut, "index.mdx"),
-    convertApiQmd(indexPath, mod.apiTitle ?? "Function reference", mod, urlMap),
+    convertApiQmd(indexText, mod.apiTitle ?? "Function reference", mod, urlMap),
     "utf8",
   );
   for (const { bases, outRel, title, section, label } of pageWrites) {
-    const srcs = bases.map((base) => path.join(refDir, `${base}.qmd`));
-    const missing = srcs.filter((src) => !fs.existsSync(src));
-    for (const src of missing) {
+    const srcs = bases.map((base) => ({ base, text: apiPageText(refDir, base) }));
+    const missing = srcs.filter((src) => src.text === null);
+    for (const { base } of missing) {
       console.warn(
-        `[generate-docs] ${mod.name}: api page missing: ${path.basename(src)}`,
+        `[generate-docs] ${mod.name}: api page missing: ${base}.qmd`,
       );
     }
     if (missing.length) continue;
@@ -5585,9 +5610,9 @@ function convertApi(mod) {
     fs.mkdirSync(path.dirname(dest), { recursive: true });
     const mdx = section
       ? `---\ntitle: ${JSON.stringify(title)}\n---\n\n${label ? `(${label})=\n\n` : ""}${srcs
-          .map((src) => convertApiQmd(src, title, mod, urlMap, true))
+          .map((src) => convertApiQmd(/** @type {string} */ (src.text), title, mod, urlMap, true))
           .join("\n\n")}`
-      : convertApiQmd(srcs[0], title, mod, urlMap);
+      : convertApiQmd(/** @type {string} */ (srcs[0].text), title, mod, urlMap);
     fs.writeFileSync(dest, mdx, "utf8");
   }
   for (const { dir, title, pages } of folderMetas) {
@@ -5920,8 +5945,8 @@ function convertApiOnlyModule(mod) {
 function convertNexusApi(mod, index) {
   const refDir = mod.apiSource;
   if (!refDir) return { navPages: [], navTitles: [] };
-  const indexPath = path.join(refDir, "index.qmd");
-  if (!fs.existsSync(indexPath)) {
+  const indexText = apiPageText(refDir, "index");
+  if (indexText === null) {
     console.warn(
       `[generate-docs] ${mod.name}: api source not found: ${refDir}`,
     );
@@ -5934,8 +5959,8 @@ function convertNexusApi(mod, index) {
   // API-only module whose pages sit at the route root).
   const apiSeg = M.apiSubdir ? `${M.apiSubdir}/` : "";
   fs.mkdirSync(apiOut, { recursive: true });
-  const sections = parseApiIndex(indexPath);
-  // `.qmd` stem -> the section file it lands on (for cross-file link rewriting).
+  const sections = parseApiIndex(indexText);
+  // Page stem -> the section file it lands on (for cross-file link rewriting).
   /** @type {Map<string,string>} */
   const baseToFile = new Map();
   for (const sec of sections)
@@ -5956,19 +5981,15 @@ function convertNexusApi(mod, index) {
     /** @type {string[]} */
     const parts = [];
     for (const base of sec.bases) {
-      const qmdPath = path.join(refDir, `${base}.qmd`);
-      if (!fs.existsSync(qmdPath)) {
+      const text = apiPageText(refDir, base);
+      if (text === null) {
         console.warn(
           `[generate-docs] ${mod.name}: api page missing: ${base}.qmd`,
         );
         continue;
       }
       let q = stripRstRoles(
-        rstInlineMath(
-          rstDocstringDirectives(
-            rstFieldLists(fs.readFileSync(qmdPath, "utf8")),
-          ),
-        ),
+        rstInlineMath(rstDocstringDirectives(rstFieldLists(text))),
       );
       q = single
         ? q.replace(/^#\s+.*$/m, "").replace(/^\n+/, "") // drop the lone module H1
