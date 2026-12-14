@@ -30,9 +30,14 @@ Docstring normalisation:
 * Sphinx docstrings write ``:param \\**kwargs:`` (the backslash is RST
   escaping); griffe compares the name backslash and all, so it never matches the
   signature. The backslashes are dropped first.
+* A Pydantic model gets the ``__init__`` Pydantic generates from its fields
+  (see ``_pydantic_init``), so its signature and ``Args:`` match runtime.
+* A Google section title straight after text (no blank line above), which
+  Napoleon accepts but griffe reads as text, gets a blank line above it.
 """
 from __future__ import annotations
 
+import ast
 import json
 import logging
 import re
@@ -43,6 +48,7 @@ from typing import Any
 
 import griffe
 import yaml
+from griffe._internal.docstrings import google as _griffe_google
 from griffe._internal.docstrings import sphinx as _griffe_sphinx
 
 SCHEMA_VERSION = 1
@@ -493,6 +499,206 @@ def _class_parameters(cls, roots: set[str]) -> list:
     return list(owner.parameters)
 
 
+# Pydantic models --------------------------------------------------------------
+
+_BASE_MODEL = {"pydantic.BaseModel", "pydantic.main.BaseModel"}
+_FIELD = {"pydantic.Field", "pydantic.fields.Field"}
+_PRIVATE_ATTR = {"pydantic.PrivateAttr", "pydantic.fields.PrivateAttr"}
+_ANNOTATED = {"typing.Annotated", "typing_extensions.Annotated"}
+_CLASS_VAR = {"typing.ClassVar", "typing_extensions.ClassVar"}
+_GENERATED = "apidoc"
+
+
+def _path(expr) -> str:
+    return expr if isinstance(expr, str) else getattr(expr, "canonical_path", str(expr))
+
+
+def _literal(expr) -> Any:
+    try:
+        return ast.literal_eval(str(expr))
+    except (ValueError, SyntaxError):
+        return None
+
+
+def _keywords(call) -> dict:
+    return {a.name: a.value for a in call.arguments if isinstance(a, griffe.ExprKeyword)}
+
+
+def _is_model(cls, loader: _Loader, memo: dict[str, bool]) -> bool:
+    """Whether ``cls`` subclasses Pydantic's ``BaseModel``. Bases in other
+    third-party packages are loaded to find out (not the stdlib or pydantic)."""
+    if cls.path not in memo:
+        memo[cls.path] = False
+        for base in cls.bases:
+            path = _path(base)
+            root = path.split(".")[0]
+            if path in _BASE_MODEL:
+                memo[cls.path] = True
+                break
+            if root == "pydantic" or root in sys.stdlib_module_names:
+                continue
+            try:
+                resolved = loader.resolve(loader.get(path))
+            except Exception:
+                continue
+            if isinstance(resolved, griffe.Class) and _is_model(resolved, loader, memo):
+                memo[cls.path] = True
+                break
+    return memo[cls.path]
+
+
+def _model_field(attr) -> tuple[Any, Any, dict] | None:
+    """A model field's annotation, default (None when required) and ``Field()``
+    keywords; None when ``attr`` isn't a field."""
+    anno = attr.annotation
+    if anno is None or attr.name.startswith("_") or attr.name == "model_config" or "property" in attr.labels:
+        return None
+    if _path(anno) in _CLASS_VAR:
+        return None
+    calls = []
+    if _path(anno) in _ANNOTATED and isinstance(anno, griffe.ExprSubscript) and isinstance(anno.slice, griffe.ExprTuple):
+        anno, *metadata = anno.slice.elements
+        calls = [e for e in metadata if isinstance(e, griffe.ExprCall)]
+    value = attr.value
+    if isinstance(value, griffe.ExprCall):
+        calls.append(value)
+    if any(_path(c.function) in _PRIVATE_ATTR for c in calls):
+        return None
+    field = next((c for c in reversed(calls) if _path(c.function) in _FIELD), None)
+    kwargs = _keywords(field) if field else {}
+    if field is not None and field is value:
+        positional = [a for a in field.arguments if not isinstance(a, griffe.ExprKeyword)]
+        default = positional[0] if positional else kwargs.get("default")
+    else:
+        default = value if value is not None else kwargs.get("default")
+    if "default_factory" in kwargs:
+        default = "<factory>"
+    elif default is not None and str(default) == "...":
+        default = None
+    return anno, default, kwargs
+
+
+def _model_config(attr) -> dict:
+    if isinstance(attr.value, griffe.ExprCall):
+        return {name: _literal(value) for name, value in _keywords(attr.value).items()}
+    config = _literal(attr.value)
+    return config if isinstance(config, dict) else {}
+
+
+def _pydantic_init(cls, loader: _Loader, memo: dict[str, bool]) -> None:
+    """Give a Pydantic model the ``__init__`` Pydantic generates: the inherited
+    ``__init__``'s parameters (``BaseModel``'s ``**data``), with a variadic
+    keyword replaced by the fields as keyword-only parameters (as
+    ``pydantic._internal._signature``). griffe would otherwise show no
+    parameters and warn about every field the docstring's ``Args:`` lists."""
+    if "__init__" in cls.members or not _is_model(cls, loader, memo):
+        return
+    try:
+        mro = cls.mro()
+    except Exception:
+        mro = []
+    custom = next(
+        (base.members["__init__"] for base in mro
+         if "__init__" in base.members and not base.members["__init__"].extra[_GENERATED].get("generated")),
+        None,
+    )
+    fields: dict[str, tuple] = {}
+    config: dict[str, Any] = {}
+    for klass in [*reversed(mro), cls]:
+        for name, member in klass.members.items():
+            if member.is_alias or not member.is_attribute:
+                continue
+            if name == "model_config":
+                config.update(_model_config(member))
+            elif (field := _model_field(member)) is not None:
+                fields[name] = field
+
+    present = list(custom.parameters)[1:] if custom else [griffe.Parameter("data", kind=griffe.ParameterKind.var_keyword)]
+    merged = {}
+    var_kw = None
+    for param in present:
+        if param.kind is griffe.ParameterKind.var_keyword:
+            var_kw = param
+        elif _literal(fields.get(param.name, (None, None, {}))[2].get("init")) is not False:
+            merged[param.name] = param
+    if var_kw is not None:
+        for name, (anno, default, kwargs) in fields.items():
+            if _literal(kwargs.get("init")) is False:
+                continue
+            param_name = name
+            if config.get("validate_by_alias", True):
+                for key in ("alias", "validation_alias"):
+                    alias = _literal(kwargs.get(key))
+                    if isinstance(alias, str) and alias.isidentifier():
+                        param_name = alias
+                        break
+            if name in merged or param_name in merged:
+                continue
+            merged[param_name] = griffe.Parameter(
+                param_name, annotation=anno, kind=griffe.ParameterKind.keyword_only, default=default
+            )
+        if config.get("extra") == "allow":
+            name = var_kw.name if custom else "extra_data"
+            while name in fields:
+                name += "_"
+            merged[name] = griffe.Parameter(name, kind=griffe.ParameterKind.var_keyword)
+
+    self_param = griffe.Parameter("self", kind=griffe.ParameterKind.positional_or_keyword)
+    init = griffe.Function(
+        "__init__", parameters=griffe.Parameters(self_param, *merged.values()), lineno=cls.lineno, endlineno=cls.lineno
+    )
+    init.extra[_GENERATED]["generated"] = True
+    cls.set_member("__init__", init)
+
+
+def _prepare(blueprints: list[_Doc], loader: _Loader, parser: str) -> None:
+    """Ready the documented objects before any docstring is parsed: Pydantic
+    models get their generated ``__init__`` (parsing checks ``Args:`` against
+    it), and Google docstrings their section gaps."""
+    memo: dict[str, bool] = {}
+    pending = list(blueprints)
+    while pending:
+        doc = pending.pop()
+        pending.extend(doc.members)
+        target = loader.resolve(doc.obj)
+        if target is None:
+            continue
+        docstrings = [target.docstring]
+        if isinstance(target, griffe.Class):
+            _pydantic_init(target, loader, memo)
+            docstrings.append(getattr(target.members.get("__init__"), "docstring", None))
+        if parser == "google":
+            for docstring in filter(None, docstrings):
+                docstring.value = _section_gaps(docstring.value)
+
+
+_RE_SECTION_TITLE = re.compile(r"^(\s*)(\w[\w ]*):\s*$")
+
+
+def _section_gaps(text: str) -> str:
+    """Put a blank line above each Google section title that follows text
+    directly: Napoleon reads it as a section, griffe as more text."""
+    lines = text.split("\n")
+    out: list[str] = []
+    fenced = False
+    for i, line in enumerate(lines):
+        if line.lstrip().startswith("```"):
+            fenced = not fenced
+        title = None if fenced else _RE_SECTION_TITLE.match(line)
+        following = lines[i + 1] if i + 1 < len(lines) else ""
+        if (
+            title
+            and title[2].lower() in _griffe_google._section_kind
+            and out
+            and out[-1].strip()
+            and following.strip()
+            and len(following) - len(following.lstrip()) > len(title[1])
+        ):
+            out.append("")
+        out.append(line)
+    return "\n".join(out)
+
+
 def _summary(obj) -> str:
     doc = obj.docstring
     parts = doc.parsed if doc is not None else []
@@ -718,7 +924,7 @@ def build(config: str = "api.yml", *, complete: bool = False, preload: tuple[str
     top = Options.parse(layout.get("options"))
     roots = _documented_roots(layout, preload)
     sections = []
-    pages: dict[str, dict] = {}
+    entries = []
     for section in layout["sections"]:
         if unknown := set(section) - {"title", "subtitle", "desc", "contents", "options", "package"}:
             sys.exit(f"Unsupported section keys: {', '.join(sorted(unknown))}")
@@ -733,8 +939,7 @@ def build(config: str = "api.yml", *, complete: bool = False, preload: tuple[str
             entry_package = entry.pop("package", package)
             groups = entry.pop("groups", None)
             opts = Options.parse(entry)
-            doc = _serialise(_blueprint(loader, name, entry_package, opts, context), roots)
-            pages[name] = {"docs": [doc], "groups": _groups(name, doc, groups) if groups else None}
+            entries.append((name, _blueprint(loader, name, entry_package, opts, context), groups))
             page_names.append(name)
         sections.append(
             {
@@ -744,6 +949,12 @@ def build(config: str = "api.yml", *, complete: bool = False, preload: tuple[str
                 "pages": page_names,
             }
         )
+
+    _prepare([blueprint for _, blueprint, _ in entries], loader, layout.get("parser", "numpy"))
+    pages: dict[str, dict] = {}
+    for name, blueprint, groups in entries:
+        doc = _serialise(blueprint, roots)
+        pages[name] = {"docs": [doc], "groups": _groups(name, doc, groups) if groups else None}
 
     out_dir = Path("reference")
     out_dir.mkdir(parents=True, exist_ok=True)
